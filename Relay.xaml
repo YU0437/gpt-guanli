@@ -1,0 +1,156 @@
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="Transparent" TextElement.Foreground="{DynamicResource Ink}" TextElement.FontFamily="Microsoft YaHei UI" TextElement.FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+ <Border.Resources>
+  <Style TargetType="Button">
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Background" Value="{DynamicResource Panel}"/>
+   <Setter Property="Cursor" Value="Hand"/><Setter Property="Padding" Value="10,7"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Border Background="{TemplateBinding Background}" CornerRadius="24" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+     <Grid><Border x:Name="shade" CornerRadius="24"/><ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid>
+    </Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="shade" Property="Background" Value="#228899AA"/></Trigger>
+     <Trigger Property="IsPressed" Value="True"><Setter TargetName="shade" Property="Background" Value="#408899AA"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".43"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+   <Setter Property="BorderThickness" Value="1"/><Setter Property="BorderBrush" Value="{DynamicResource Edge}"/>
+  </Style>
+  <Style TargetType="Path">
+   <Setter Property="Stroke" Value="{DynamicResource Muted}"/><Setter Property="StrokeThickness" Value="1.6"/>
+   <Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/>
+   <Setter Property="StrokeLineJoin" Value="Round"/><Setter Property="VerticalAlignment" Value="Center"/>
+  </Style>
+  <Style TargetType="ScrollBar">
+   <Setter Property="Width" Value="6"/><Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ScrollBar"><Track x:Name="PART_Track" IsDirectionReversed="True">
+     <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Width="4" Background="{DynamicResource Muted}" Opacity=".34" CornerRadius="2"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+    </Track></ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Attention" TargetType="Border">
+   <Setter Property="Width" Value="16"/><Setter Property="Height" Value="16"/>
+   <Setter Property="CornerRadius" Value="8"/><Setter Property="Background" Value="#EC681C"/>
+   <Setter Property="Visibility" Value="Collapsed"/>
+   <Style.Triggers><DataTrigger Binding="{Binding NeedsRelay}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+  </Style>
+  <DataTemplate x:Key="ChatTitle">
+   <DockPanel Margin="3,0">
+    <Border Style="{StaticResource Attention}" Margin="0,0,6,0">
+     <TextBlock Text="!" FontFamily="Segoe UI" FontSize="12" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" Foreground="{DynamicResource Ink}"/>
+   </DockPanel>
+  </DataTemplate>
+  <DataTemplate x:Key="ChatRow">
+   <Grid Width="328" Margin="10,8">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/><ColumnDefinition Width="20"/></Grid.ColumnDefinitions>
+    <Grid HorizontalAlignment="Left" VerticalAlignment="Center">
+     <Path Data="M1,2 Q1,0 3,0 H13 Q15,0 15,2 V9 Q15,11 13,11 H7 L3,14 V11 Q1,11 1,9 Z" Stroke="{DynamicResource Muted}" StrokeThickness="1.3" StrokeLineJoin="Round">
+      <Path.Style><Style TargetType="Path"><Style.Triggers><DataTrigger Binding="{Binding NeedsRelay}" Value="True"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers></Style></Path.Style>
+     </Path>
+     <Border Style="{StaticResource Attention}"><TextBlock Text="!" FontFamily="Segoe UI" FontSize="12" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+    </Grid>
+    <StackPanel Grid.Column="1">
+     <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Ink}">
+      <TextBlock.ToolTip><TextBlock Text="{Binding Name}" TextWrapping="Wrap" MaxWidth="360"/></TextBlock.ToolTip>
+     </TextBlock>
+     <DockPanel Margin="0,4,0,0">
+      <TextBlock Text="{Binding Badge}" FontSize="11" Margin="0,0,10,0">
+       <TextBlock.Style><Style TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+        <Style.Triggers>
+         <DataTrigger Binding="{Binding NeedsRelay}" Value="True"><Setter Property="Foreground" Value="{DynamicResource Warn}"/></DataTrigger>
+         <DataTrigger Binding="{Binding Busy}" Value="True"><Setter Property="Foreground" Value="{DynamicResource Accent}"/></DataTrigger>
+        </Style.Triggers>
+       </Style></TextBlock.Style>
+      </TextBlock>
+      <TextBlock DockPanel.Dock="Right" Text="{Binding Time}" Foreground="{DynamicResource Muted}" FontFamily="Segoe UI" FontSize="11.5" Margin="6,0,0,0"/>
+      <TextBlock Text="{Binding Project}" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource Muted}" FontSize="11"/>
+     </DockPanel>
+    </StackPanel>
+    <Path Grid.Column="2" Data="M1,6 L5,10 13,2" Stroke="{DynamicResource Accent}" StrokeThickness="2" StrokeLineJoin="Round" VerticalAlignment="Center" HorizontalAlignment="Right">
+     <Path.Style><Style TargetType="Path">
+      <Setter Property="Visibility" Value="Hidden"/>
+      <Style.Triggers><DataTrigger Binding="{Binding IsSelected,RelativeSource={RelativeSource AncestorType=ComboBoxItem}}" Value="True"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+     </Style></Path.Style>
+    </Path>
+   </Grid>
+  </DataTemplate>
+  <DataTemplate x:Key="Account">
+   <StackPanel Orientation="Horizontal" Margin="4,5">
+    <Grid Width="32" Height="30">
+     <Ellipse Width="30" Height="30" HorizontalAlignment="Left"><Ellipse.Fill><ImageBrush ImageSource="{Binding Portrait}" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
+     <Border Style="{StaticResource Attention}" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-2,-2" BorderBrush="{DynamicResource Panel}" BorderThickness="1">
+      <TextBlock Text="!" FontFamily="Segoe UI" FontSize="11" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+     </Border>
+    </Grid>
+    <TextBlock Text="{Binding Name}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Margin="7,0,0,0" Foreground="{DynamicResource Ink}"/>
+   </StackPanel>
+  </DataTemplate>
+  <Style TargetType="ComboBoxItem">
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+    <Border x:Name="option" CornerRadius="9" Margin="0,1" Background="Transparent"><ContentPresenter Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"/></Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="option" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+     <Trigger Property="IsSelected" Value="True"><Setter TargetName="option" Property="Background" Value="{DynamicResource Selected}"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ComboBox">
+   <Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+    <Grid>
+     <ToggleButton Focusable="False" Cursor="Hand" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent},Mode=TwoWay}">
+      <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+       <Border x:Name="bg" Background="Transparent" CornerRadius="20">
+        <Grid><ContentPresenter Margin="0,0,20,0" VerticalAlignment="Center"/><Path Data="M1,1 L5,5 L9,1" Stroke="{DynamicResource Muted}" StrokeThickness="1.5" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"/></Grid>
+       </Border>
+       <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bg" Property="Background" Value="{DynamicResource Hover}"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></ToggleButton.Template>
+      <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"/>
+     </ToggleButton>
+     <Popup x:Name="PART_Popup" Placement="Bottom" HorizontalOffset="{Binding Path=(Canvas.Left), RelativeSource={RelativeSource TemplatedParent}}" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Focusable="False">
+      <Border MinWidth="140" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" CornerRadius="14" BorderThickness="1" Margin="0,6,0,0" Padding="6">
+       <ScrollViewer MaxHeight="340" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><ItemsPresenter/></ScrollViewer>
+      </Border>
+     </Popup>
+    </Grid>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+ </Border.Resources>
+ <Grid>
+  <Grid.RowDefinitions><RowDefinition Height="56"/><RowDefinition Height="416"/><RowDefinition Height="46"/></Grid.RowDefinitions>
+  <Border x:Name="header" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="27" Margin="9,2" Padding="6,4">
+   <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="118"/><ColumnDefinition Width="21"/><ColumnDefinition/><ColumnDefinition Width="34"/></Grid.ColumnDefinitions>
+    <ComboBox x:Name="source" Canvas.Left="0" Tag="{StaticResource Account}" ItemTemplate="{StaticResource Account}" ToolTip="原账号"/>
+    <Border Grid.Column="1" Background="{DynamicResource Edge}" Width="1" Height="19"/>
+    <ComboBox Grid.Column="2" x:Name="chats" TextSearch.TextPath="Name" Canvas.Left="-128" Tag="{StaticResource ChatTitle}" ItemTemplate="{StaticResource ChatRow}"/>
+    <Button Grid.Column="3" x:Name="cancel" ToolTip="关闭  Esc" VerticalAlignment="Center" Width="32" Height="32" Padding="0" BorderThickness="0"><Path Data="M1,1 L12,12 M1,12 L12,1"/></Button>
+   </Grid>
+  </Border>
+  <Grid Grid.Row="1" x:Name="body">
+   <Border x:Name="editor" Visibility="Collapsed" CornerRadius="22" Margin="10" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" Padding="16,14,12,12">
+    <DockPanel>
+     <DockPanel DockPanel.Dock="Top" Margin="2,0,4,9">
+      <Path Data="M1,4 L6,4 8,6 15,6 15,15 1,15 Z" Margin="0,0,7,3"/>
+      <TextBlock x:Name="folder" Foreground="{DynamicResource Muted}" TextTrimming="CharacterEllipsis" FontSize="12"/>
+     </DockPanel>
+     <RichTextBox x:Name="preview" IsUndoEnabled="False" AcceptsReturn="True" BorderThickness="0" FontSize="14" VerticalScrollBarVisibility="Auto" Background="Transparent" Foreground="{DynamicResource Ink}" CaretBrush="{DynamicResource Ink}" Padding="0,0,4,0"/>
+    </DockPanel>
+   </Border>
+   <Border x:Name="toast" Visibility="Collapsed" Background="{DynamicResource Panel}" Margin="14,0,14,18" Padding="14,9" CornerRadius="15" BorderBrush="{DynamicResource Edge}" BorderThickness="1" VerticalAlignment="Bottom" HorizontalAlignment="Center">
+    <TextBlock x:Name="status" FontSize="12" TextWrapping="Wrap" TextAlignment="Center"/>
+   </Border>
+  </Grid>
+  <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Center">
+   <Button x:Name="refresh" ToolTip="刷新会话与额度" Width="41" Height="41" Padding="0"><Path Data="M15,7 A7,7 0 1 0 14,12 M15,2 V7 H10"/></Button>
+   <Button x:Name="edit" ToolTip="预览和编辑交接内容" Height="41" Margin="10,0" Padding="17,0">
+    <StackPanel Orientation="Horizontal"><Path Data="M1,7 Q9,-4 17,7 Q9,18 1,7 Z M12,7 A3,3 0 1 1 6,7 A3,3 0 1 1 12,7" Margin="0,0,7,0" Stroke="{DynamicResource Accent}"/><TextBlock x:Name="editLabel" Text="预览"/></StackPanel>
+   </Button>
+   <Button x:Name="copy" ToolTip="复制接力提示" Width="41" Height="41" Padding="0"><Path Data="M5,5 H15 V16 H5 Z M1,12 V1 H11"/></Button>
+  </StackPanel>
+ </Grid>
+</Border>

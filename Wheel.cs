@@ -1,0 +1,695 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Interop;
+using System.Windows.Input;
+using System.Windows.Threading;
+using Forms=System.Windows.Forms;
+using System.Linq;
+using System.Collections.Generic;
+
+class Wheel : Window {
+    Face face=new Face();
+    static readonly string FilterFile=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"hide-empty.mode");
+    Forms.NotifyIcon tray;
+    DispatcherTimer release=new DispatcherTimer(DispatcherPriority.Input){Interval=TimeSpan.FromMilliseconds(16)};
+    IntPtr handle,foregroundBeforeOpen;
+    readonly WheelKeys keys;
+    readonly WindowFocus focus;
+    readonly RelayMonitor monitor;
+    RelayWindow relay;
+    readonly MemoryCare memory;
+    bool held,stayOpen,refreshing,opening,counting,refreshAgain,discovering;
+    IntPtr repaired;
+    bool warmed;
+    int refreshTick;
+    long nextQuotaUpdate=long.MaxValue;
+    int selection;
+    readonly HashSet<int> waking=new HashSet<int>();
+    readonly HashSet<int> closing=new HashSet<int>();
+    readonly DispatcherTimer badgeTimer=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(500)};
+    ProfileMap map=new ProfileMap();
+    RunningTasks.Status lastStatus;
+    readonly long[] goodUntil=new long[Profiles.Count];
+    readonly System.Diagnostics.Stopwatch uptime=System.Diagnostics.Stopwatch.StartNew();
+    int view;
+    string Combo=>keys.Caption;
+    public Wheel(){
+        Title="GPT 轮盘";
+        Width=Height=Face.Size;WindowStyle=WindowStyle.None;
+        Background=Brushes.Transparent;AllowsTransparency=true;Topmost=true;
+        ShowInTaskbar=false;ResizeMode=ResizeMode.NoResize;
+        Content=face;
+        handle=new WindowInteropHelper(this).EnsureHandle();
+        HwndSource.FromHwnd(handle).AddHook(Message);
+        keys=new WheelKeys(handle);
+        var preferred=WheelKeys.Preferred();
+        if(!keys.Bind(preferred))keys.Bind(WheelKeys.Options.Last());
+        string theme=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"dark.mode");
+        face.dark=File.Exists(theme);
+        face.Filter(File.Exists(FilterFile));
+        var menu=new Forms.ContextMenuStrip();
+        var bindings=new Forms.ToolStripMenuItem("快捷键   "+Combo);
+        foreach(var candidate in WheelKeys.Options) {
+            var item=new Forms.ToolStripMenuItem(candidate.label){Tag=candidate,Checked=keys.Selected==candidate};
+            item.Click+=(s,e)=>{
+                if(!keys.Bind(candidate)){
+                    Notice("暂时无法使用 "+candidate.label+"，已保留 "+Combo);
+                    return;
+                }
+                foreach(Forms.ToolStripMenuItem other in bindings.DropDownItems)other.Checked=other.Tag==keys.Selected;
+                bindings.Text="快捷键   "+Combo;
+                tray.Text="GPT 轮盘 · "+Combo;
+                try {File.WriteAllText(WheelKeys.FileName,candidate.id);}
+                catch(Exception ex){Notice("快捷键已更改，但保存失败 • "+ex.Message);}
+            };
+            bindings.DropDownItems.Add(item);
+        }
+        menu.Items.Add(bindings);
+        menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
+        menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
+        var themeItem=new Forms.ToolStripMenuItem("深色模式"){Checked=face.dark,CheckOnClick=true};
+        themeItem.CheckedChanged+=(s,e)=>{
+            face.dark=themeItem.Checked;
+            face.InvalidateVisual();
+            try { if(face.dark)File.WriteAllText(theme,"1");else File.Delete(theme); }
+            catch(Exception err){Notice("无法保存外观设置 • "+err.Message);}
+        };
+        menu.Items.Add(themeItem);
+        focus=new WindowFocus();
+        var solo=new Forms.ToolStripMenuItem("自动最小化其他 GPT 窗口"){Checked=focus.Enabled};
+        solo.Click+=(s,e)=>{
+            try{
+                focus.Set(!focus.Enabled);
+                if(focus.Enabled && !focus.Watching)Notice("当前只能在轮盘选取窗口时自动最小化");
+            }catch(Exception ex){Notice("无法更改窗口设置 • "+ex.Message);}
+            solo.Checked=focus.Enabled;
+        };
+        menu.Items.Add(solo);
+        memory=new MemoryCare(()=>map,()=>opening || IsVisible,Notice);
+        var lowMemory=new Forms.ToolStripMenuItem("内存紧张时回收空闲窗口内存"){Checked=memory.Enabled};
+        lowMemory.Click+=(s,e)=>{
+            try{memory.Set(!memory.Enabled);}
+            catch(Exception ex){Notice("无法保存内存设置 • "+ex.Message);}
+            lowMemory.Checked=memory.Enabled;
+        };
+        menu.Items.Add(lowMemory);
+        menu.Items.Add("立即回收空闲窗口内存",null,(s,e)=>memory.Run(true));
+        var startup=new Forms.ToolStripMenuItem("开机自启"){Checked=LoginStart.Enabled};
+        startup.Click+=(s,e)=>{
+            try {LoginStart.Set(!LoginStart.Enabled);}
+            catch(Exception ex){Notice("无法更改开机自启 • "+ex.Message);}
+            startup.Checked=LoginStart.Enabled;
+        };
+        menu.Opening+=(s,e)=>startup.Checked=LoginStart.Enabled;
+        menu.Items.Add(startup);
+        menu.Items.Add("使用说明",null,(s,e)=>System.Diagnostics.Process.Start(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"使用说明.txt")));
+        menu.Items.Add(new Forms.ToolStripSeparator());
+        menu.Items.Add("退出",null,(s,e)=>Close());
+        tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location),
+            Text="GPT 轮盘 · "+Combo,ContextMenuStrip=menu,Visible=true};
+        tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Dispatcher.BeginInvoke(new Action(()=>Open(false)));};
+        Closed+=(s,e)=>{release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
+        monitor=new RelayMonitor(Notice);
+        Closed+=(s,e)=>monitor.Stop();
+        MouseMove+=(s,e)=>HoverAt(e.GetPosition(face));
+        MouseLeave+=(s,e)=>Hover(-1);
+        MouseLeftButtonDown+=(s,e)=>{e.Handled=true;ClickAt(e.GetPosition(face),false);};
+        MouseRightButtonDown+=(s,e)=>{e.Handled=true;ClickAt(e.GetPosition(face),true);};
+        PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape || e.SystemKey==Key.Escape)Dismiss();e.Handled=true;};
+        Deactivated+=(s,e)=>{if(IsVisible && !stayOpen)Dismiss();};
+        release.Tick+=(s,e)=>{
+            if(stayOpen){
+                // A passive wheel never receives a click on the underlying desktop.
+                FrameworkElement surface=face;
+                double mid=Face.Size/2;
+                if((InputHealth.ButtonDown() && !surface.IsMouseOver &&
+                    ((Mouse.GetPosition(surface)-new Point(mid,mid)).Length>194)) ||
+                   (Native.GetAsyncKeyState(18)<0 && Native.GetAsyncKeyState(9)<0) ||
+                   (!keys.PassiveOpen && Native.GetAsyncKeyState(27)<0))Dismiss();
+                return;
+            }
+            if(held && (!keys.Down() || (keys.PassiveOpen && !opening &&
+                Native.GetForegroundWindow()!=foregroundBeforeOpen)))Dismiss();
+        };
+        badgeTimer.Tick+=(s,e)=>{
+            RefreshCounts();
+            if(++refreshTick%2==0)RefreshQuotas();
+            if(refreshTick%2==0)Discover();
+        };
+        Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{
+            Discover();
+            RefreshQuotas();
+        }));
+        if(focus.Enabled && !focus.Watching)Notice("当前只能在轮盘选取窗口时自动最小化");
+        if(keys.Selected!=preferred)Notice("无法启用 "+preferred.label+"，当前方式为 "+Combo+"。");
+    }
+    void Notice(string text)=>tray.ShowBalloonTip(3500,"GPT 轮盘",text,Forms.ToolTipIcon.Info);
+    int relayRequest;
+    bool relayOpening;
+    async void RelayFromShortcut(IntPtr foreground){
+        int request=++relayRequest;
+        // A second press also cancels a slow lookup before the window appears.
+        if(relayOpening){relayOpening=false;return;}
+        if(relay!=null && relay.IsVisible && relay.WindowState!=WindowState.Minimized){
+            relay.CollapseRelay();
+            return;
+        }
+        relayOpening=true;
+        RelayFocus current=null;
+        if(foreground!=IntPtr.Zero && foreground==Native.GetForegroundWindow()){
+            try{
+                var profiles=await Profiles.ProcessesAsync();
+                current=await Task.Run(()=>RelayFocus.Capture(foreground,profiles));
+            }catch(Exception){/* Preserve the normal account picker if the window is unavailable. */}
+        }
+        if(request!=relayRequest)return;
+        relayOpening=false;
+        if(foreground!=Native.GetForegroundWindow())return;
+        ShowRelay(current?.profile??-1,current);
+    }
+    void ShowRelay(int i,RelayFocus current=null){
+        if(opening)return;
+        relayRequest++;
+        relayOpening=false;
+        if(IsVisible)Dismiss();
+        if(relay==null){
+            relay=new RelayWindow(i,face.dark,initial:current);
+            relay.Closed+=(s,e)=>relay=null;
+        }
+        relay.SelectSource(i,current);
+    }
+    void ClickAt(Point pt,bool right){
+        if(!right && Face.Center(pt)){
+            if(opening)return;
+            KeepOpen();
+            face.Filter(!face.HideEmpty);
+            HoverAt(pt);
+            try{
+                if(face.HideEmpty)File.WriteAllText(FilterFile,"1");
+                else File.Delete(FilterFile);
+            }catch(Exception){Notice("这次已切换，但无法保存隐藏偏好。");}
+            return;
+        }
+        int i=face.Index(pt);
+        if(i>=0 && !right && Native.GetAsyncKeyState(17)<0 && keys.Selected?.modifier!=3){
+            ShowRelay(i);
+            return;
+        }
+        if(i>=0)OpenWindow(i,right);else Dismiss();
+    }
+    IntPtr Message(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
+        // WM_MOUSEACTIVATE: accept the click without moving keyboard focus.
+        if(msg==0x21 && keys!=null && keys.PassiveOpen){
+            handled=true;
+            return new IntPtr(3);
+        }
+        if(keys!=null && keys.Handles(msg,w)){
+            handled=true;
+            if(keys.IsCancel(msg,w))Dismiss();
+            else if(keys.IsRelay(msg,w))RelayFromShortcut(l);
+            else if(keys.IsRelease(msg,w)){if(held)Dismiss();}
+            else if(keys.Down()){
+                if(stayOpen)Dismiss();else Open(true);
+            }
+        }
+        return IntPtr.Zero;
+    }
+    void HoverAt(Point pt)=>Hover(face.Index(pt),Face.Center(pt));
+    void Hover(int i,bool center=false){
+        if(face.hover==i && face.centerHot==center)return;
+        face.centerHot=center;
+        face.hover=i;face.Cursor=i<0 && !center?Cursors.Arrow:Cursors.Hand;face.InvalidateVisual();
+    }
+    void KeepOpen(){
+        // Detach from both key-up paths on mouse-down, before any async work.
+        held=false;
+        stayOpen=true;
+        release.Start();
+    }
+    void Dismiss(){
+        held=stayOpen=false;
+        keys.PassiveOpen=false;release.Stop();badgeTimer.Stop();Hide();
+        if(!opening){
+            focus.Pause(false);
+            if(repaired!=IntPtr.Zero && Native.GetForegroundWindow()==repaired)focus.Schedule(repaired);
+        }
+        repaired=IntPtr.Zero;
+    }
+    void SetMap(ProfileMap fresh){
+        map=fresh;
+        int mask=0;
+        foreach(int index in fresh.Values)mask|=1<<index;
+        face.openMask=mask;
+    }
+    async void Discover(){
+        if(discovering)return;
+        discovering=true;
+        try{
+            var fresh=await Profiles.ProcessesAsync();
+            if(fresh==map)return;
+            bool changed=map.Count!=fresh.Count || map.Any(p=>!fresh.TryGetValue(p.Key,out int idx) || idx!=p.Value || !map.Live(p.Key));
+            if(changed)SetMap(fresh);
+            if(!IsVisible && lastStatus==null)RefreshCounts(true);
+            if(IsVisible){
+                int index=Profiles.DisplayedIndex(foregroundBeforeOpen,map);
+                if(index!=face.active){face.active=index;face.InvalidateVisual();}
+                if(changed)RefreshCounts();
+            }
+        }catch(Exception ex){
+            if(IsVisible)WindowHealth.Record(-1,"discovery-"+ex.GetType().Name,0);
+        }finally{discovering=false;}
+    }
+    async void RefreshCounts(bool preload=false){
+        if(counting || (!IsVisible && !preload))return;
+        counting=true;
+        var current=map;
+        int generation=view;
+        try{
+            var next=await Task.Run(()=>RunningTasks.Snapshot(current));
+            if(current!=map || view!=generation)return;
+            long now=uptime.ElapsedMilliseconds;
+            for(int i=0;i<Profiles.Count;i++){
+                if(next.Running[i]>=0)goodUntil[i]=now+8000;
+                else if(now<goodUntil[i])next.Retain(lastStatus,i);
+            }
+            lastStatus=next;
+            if(!next.Running.SequenceEqual(face.running) || !next.Unread.SequenceEqual(face.completed) || !next.Failed.SequenceEqual(face.failed)){
+                face.running=next.Running;
+                face.completed=next.Unread;
+                face.failed=next.Failed;
+                if(IsVisible)face.InvalidateVisual();
+            }
+        }catch(Exception ex){WindowHealth.Record(-1,"badges-"+ex.GetType().Name,0);}
+        finally{
+            counting=false;
+            if(IsVisible && (current!=map || view!=generation))RefreshCounts();
+        }
+    }
+    async void RefreshQuotas(){
+        if(refreshing){refreshAgain=true;return;}
+        refreshing=true;
+        try{
+            var data=await Task.Run(()=>Profiles.Homes.Select(Quota.Read).ToArray());
+            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if(!data.SequenceEqual(face.quotas) || now>=nextQuotaUpdate){
+                nextQuotaUpdate=long.MaxValue;
+                foreach(var q in data){
+                    if(q?.week!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.week.NextUpdate(now));
+                    if(q?.shortTerm!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.shortTerm.NextUpdate(now));
+                }
+                face.quotas=data;
+                if(face.Reflow(now) && IsVisible)HoverAt(Mouse.GetPosition(face));
+                if(IsVisible)face.InvalidateVisual();
+            }
+            if(!warmed){
+                warmed=true;
+                _=Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(()=>{
+                    if(!IsVisible)face.Warm();
+                }));
+            }
+        }catch(Exception ex){WindowHealth.Record(-1,"quota-"+ex.GetType().Name,0);}
+        finally{
+            refreshing=false;
+            if(refreshAgain){refreshAgain=false;if(IsVisible)RefreshQuotas();}
+        }
+    }
+    void Open(bool hot){
+        if(opening)return;
+        FrameworkElement surface=face;
+        view++;
+        stayOpen=false;
+        repaired=IntPtr.Zero;
+        focus.Pause(true);
+        held=hot;
+        if(held)release.Start();else release.Stop();
+        if(!IsVisible)foregroundBeforeOpen=Native.GetForegroundWindow();
+        // Never flash a stale red or green badge after a long time hidden.
+        if(lastStatus!=null && goodUntil.Any(t=>t>0 && t<uptime.ElapsedMilliseconds)){
+            face.running=(int[])lastStatus.Running.Clone();
+            face.completed=(bool[])lastStatus.Unread.Clone();
+            face.failed=(bool[])lastStatus.Failed.Clone();
+            for(int i=0;i<Profiles.Count;i++)if(goodUntil[i]<uptime.ElapsedMilliseconds){
+                face.running[i]=0;face.completed[i]=face.failed[i]=false;
+            }
+        }
+        face.Reflow(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        int live=0;
+        foreach(var p in map)if(map.Live(p.Key))live|=1<<p.Value;
+        face.openMask=live;
+        face.active=Profiles.DisplayedIndex(foregroundBeforeOpen,map);
+        Hover(-1);face.InvalidateVisual();
+        var cursor=Forms.Cursor.Position;
+        var area=Forms.Screen.FromPoint(cursor).WorkingArea;
+        var t=HwndSource.FromHwnd(handle).CompositionTarget.TransformFromDevice;
+        double width=area.Width*t.M11,height=area.Height*t.M22;
+        int design=Face.Size;
+        double size=Math.Min(design,Math.Min(width,height));
+        Width=Height=size;
+        if(surface.LayoutTransform.Value.M11!=size/design)
+            surface.LayoutTransform=new ScaleTransform(size/design,size/design);
+        surface.Width=surface.Height=design;
+        Left=area.Left*t.M11+Math.Max(0,Math.Min(width-size,(cursor.X-area.Left)*t.M11-size/2));
+        Top=area.Top*t.M22+Math.Max(0,Math.Min(height-size,(cursor.Y-area.Top)*t.M22-size/2));
+        if(!IsVisible && SystemParameters.ClientAreaAnimation){
+            var scale=new ScaleTransform(1,1);
+            surface.RenderTransformOrigin=new Point(.5,.5);
+            surface.RenderTransform=scale;
+            var enter=new DoubleAnimation(.935,1,TimeSpan.FromMilliseconds(126)){
+                EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut},FillBehavior=FillBehavior.Stop};
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty,enter);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty,enter);
+            surface.BeginAnimation(OpacityProperty,new DoubleAnimation(.55,1,TimeSpan.FromMilliseconds(90)){FillBehavior=FillBehavior.Stop});
+        }
+        keys.PassiveOpen=(hot && keys.Selected==WheelKeys.Options[0]);
+        ShowActivated=!keys.PassiveOpen;
+        Show();
+        if(!keys.PassiveOpen)Activate();
+        refreshTick=0;
+        Discover();
+        RefreshCounts();
+        badgeTimer.Start();
+        HoverAt(Mouse.GetPosition(face));
+        RefreshQuotas();
+    }
+    internal static bool CanFocus(IntPtr current,IntPtr target,IntPtr wheel,IntPtr original)=>
+        current==target || current==wheel || current==original || current==IntPtr.Zero;
+    async void StartExit(int i,ProfileMap pressed){
+        // Release the wheel while this instance handles WM_CLOSE. Block only
+        // attempts to re-open or exit the very same profile until it finishes.
+        if(!closing.Add(i))return;
+        var elapsed=System.Diagnostics.Stopwatch.StartNew();
+        string outcome="exit-error";
+        try{outcome=await ExitEmpty(i,pressed);}
+        catch(Exception ex){
+            outcome="exit-error-"+ex.GetType().Name;
+            Notice(Profiles.Names[i]+" 无法确认状态或完成退出，请稍后重试。");
+        }finally{
+            closing.Remove(i);
+            WindowHealth.Record(i,outcome,elapsed.ElapsedMilliseconds);
+        }
+    }
+    async Task<string> ExitEmpty(int i,ProfileMap pressed){
+        string name=Profiles.Names[i];
+        var target=await Profiles.ProcessesAsync(force:true);
+        SetMap(target);
+        int pid=ProfileExit.Target(target,i);
+        if(pid==0){Notice(name+" 未在运行。");return "exit-absent";}
+        if(pid<0 || ProfileExit.Target(pressed,i)!=pid || !pressed.Live(pid) || waking.Contains(pid)){
+            Notice(name+" 的实例已变化或正在唤醒，已取消退出。");
+            return "exit-changed";
+        }
+        string reason=await Task.Run(()=>ProfileExit.Close(target,i,pid));
+        if(reason!=null){Notice(name+" "+reason);return "exit-stopped";}
+        face.openMask&=~(1<<i);
+        Discover();
+        return "exit pid="+pid;
+    }
+    async void OpenWindow(int i,bool recover=false){
+        if(opening)return;
+        // A previous click may have closed or refocused the original foreground.
+        if(stayOpen){
+            var foreground=Native.GetForegroundWindow();
+            if(foreground!=handle)foregroundBeforeOpen=foreground;
+        }
+        if(recover)KeepOpen();
+        if(closing.Contains(i)){Notice(Profiles.Names[i]+" 正在退出，请稍后重试。");return;}
+        opening=true;
+        // Freeze the gesture before waiting for mouse-up or a quota refresh.
+        bool exit=recover && face.ExitOnRightClick(i,Native.GetAsyncKeyState(16)<0);
+        var pressed=map;
+        memory.Touch(i);
+        int ticket=++selection;
+        IntPtr confirmed=IntPtr.Zero;
+        var elapsed=System.Diagnostics.Stopwatch.StartNew();
+        string outcome="failed";
+        try {
+            // Do not transfer the matching button-up to a different application.
+            while(InputHealth.ButtonDown() && elapsed.ElapsedMilliseconds<1500)await Task.Delay(12);
+            if(InputHealth.ButtonDown()){outcome="button-held";return;}
+            if(recover && !stayOpen){outcome="cancel";return;}
+            if(Mouse.Captured!=null)Mouse.Capture(null);
+            if(exit){
+                StartExit(i,pressed);
+                outcome=null;
+                return;
+            }
+            // Right-click deliberately cycles focus through the wheel. A normal
+            // selection leaves the current editor alone until the target is ready.
+            if(recover && keys.PassiveOpen && Native.GetForegroundWindow()==foregroundBeforeOpen){
+                int originalPid,profile;
+                Native.GetWindowThreadProcessId(foregroundBeforeOpen,out originalPid);
+                if(map.TryGetValue(originalPid,out profile) && profile==i)
+                    WindowHealth.Record(i,"before-refocus "+InputHealth.State(foregroundBeforeOpen,originalPid),0);
+                Activate();
+            }
+            var fresh=await Profiles.ProcessesAsync(i);
+            if(recover && !stayOpen){outcome="cancel";return;}
+            SetMap(fresh);
+            var h=Profiles.Windows(fresh)[i];
+            if(!CanFocus(Native.GetForegroundWindow(),h,handle,foregroundBeforeOpen)){
+                outcome="focus-changed";
+                return;
+            }
+            if(h==IntPtr.Zero){
+                if(recover){outcome="no-window";Notice(Profiles.Names[i]+" 没有可恢复的窗口。");return;}
+                Dismiss();
+                await Task.Run(()=>Profiles.Launch(i));
+                outcome="launch";
+                return;
+            }
+            int pid,index;
+            Native.GetWindowThreadProcessId(h,out pid);
+            if(!fresh.TryGetValue(pid,out index) || index!=i || !fresh.Live(pid))return;
+            if(waking.Contains(pid)){outcome="already-waking";return;}
+            if(recover)InputHealth.Diagnose(i,h,pid,"manual");
+            var mode=WindowHealth.Mode(Native.IsWindowVisible(h),Native.IsIconic(h));
+            bool restoring=mode!=WindowHealth.RestoreMode.Activate;
+            bool appWake=mode==WindowHealth.RestoreMode.Hidden;
+            if(restoring){
+                if(!await WindowHealth.Responsive(h,pid) && !await WindowHealth.Responsive(h,pid)){
+                    outcome="blocked-before-restore";
+                    InputHealth.Diagnose(i,h,pid,outcome);
+                    Notice(Profiles.Names[i]+" 暂未响应或有弹窗，已暂停恢复。");
+                    return;
+                }
+                if(recover && !stayOpen){outcome="cancel";return;}
+                if(!WindowHealth.SameWindow(h,pid) || !CanFocus(Native.GetForegroundWindow(),h,handle,foregroundBeforeOpen)){
+                    outcome="focus-changed";
+                    return;
+                }
+                if(appWake){
+                    if(!recover)Dismiss();
+                    // Waiting for Electron can take seconds. Release the wheel
+                    // immediately and never focus an obsolete selection.
+                    WakeHidden(i,h,pid,recover,ticket,foregroundBeforeOpen);
+                    outcome="waking pid="+pid;
+                    return;
+                }else if(Native.IsWindowVisible(h) && Native.IsIconic(h)){
+                    Native.ShowWindowAsync(h,9);
+                }
+            }
+            bool ready=await WindowHealth.WaitReady(()=>WindowHealth.SameWindow(h,pid),
+                ()=>Profiles.Displayed(h),()=>WindowHealth.Responsive(h,pid));
+            if(recover && !stayOpen){outcome="cancel";return;}
+            if(!ready){
+                outcome="not-ready";
+                InputHealth.Diagnose(i,h,pid,outcome);
+                Notice(Profiles.Names[i]+" 尚未恢复或有弹窗。已保留原窗口，请稍后重试。");
+                return;
+            }
+            var current=Native.GetForegroundWindow();
+            if(!CanFocus(current,h,handle,foregroundBeforeOpen)){
+                outcome="focus-changed";
+                return;
+            }
+            if(current!=h)Native.SetForegroundWindow(h);
+            if(!recover)Dismiss();
+            if(Native.GetForegroundWindow()!=h)await Task.Delay(90);
+            if(!WindowHealth.SameWindow(h,pid) || Native.GetForegroundWindow()!=h || !Profiles.Displayed(h)){
+                outcome="not-foreground";
+                Notice("已找到"+Profiles.Names[i]+"，请点击任务栏中闪烁的窗口。");
+                return;
+            }
+            if(recover){
+                await Task.Delay(65);
+                if(InputHealth.CancelStaleCapture(h,pid))WindowHealth.Record(i,"cancel-capture",elapsed.ElapsedMilliseconds);
+                WindowHealth.Repaint(h,pid);
+            }
+            confirmed=h;
+            if(stayOpen)TrackRecovery(i,h);
+            outcome=(recover?"refocus":restoring?"restore-minimized":"activate")+" pid="+pid;
+            ObserveInput(i,h,pid,recover,false,ticket);
+        } catch(Exception ex){Notice("操作失败 • "+ex.Message);}
+        finally{
+            if(IsVisible && !stayOpen)Dismiss();
+            opening=false;
+            if(!IsVisible){
+                focus.Pause(false);
+                if(confirmed!=IntPtr.Zero)focus.Schedule(confirmed);
+            }
+            if(outcome!=null)WindowHealth.Record(i,outcome,elapsed.ElapsedMilliseconds);
+        }
+    }
+    void TrackRecovery(int i,IntPtr h){
+        repaired=foregroundBeforeOpen=h;
+        face.active=i;
+        face.InvalidateVisual();
+    }
+    async void WakeHidden(int i,IntPtr h,int pid,bool manual,int ticket,IntPtr original){
+        if(!waking.Add(pid))return;
+        int generation=view;
+        var sw=System.Diagnostics.Stopwatch.StartNew();
+        bool current()=>ticket==selection && generation==view && (!IsVisible || (manual && stayOpen)) && WindowHealth.SameWindow(h,pid) &&
+            CanFocus(Native.GetForegroundWindow(),h,handle,original);
+        try{
+            bool ok=await WindowHealth.Wake(h,pid,()=>Profiles.Launch(i),()=>current() && !Native.IsWindowVisible(h));
+            if(!current())return;
+            if(!ok){
+                InputHealth.Diagnose(i,h,pid,"hidden-wake-unconfirmed");
+                Notice(Profiles.Names[i]+" 暂未确认页面恢复，已保留原进程。");
+                return;
+            }
+            if(Native.GetForegroundWindow()!=h)Native.SetForegroundWindow(h);
+            await Task.Delay(90);
+            if(!current() || Native.GetForegroundWindow()!=h)return;
+            if(manual)WindowHealth.Repaint(h,pid);
+            if(stayOpen)TrackRecovery(i,h);else focus.Schedule(h);
+            WindowHealth.Record(i,"hidden-wake pid="+pid,sw.ElapsedMilliseconds);
+            ObserveInput(i,h,pid,manual,true,ticket);
+        }catch(Exception ex){
+            WindowHealth.Record(i,"wake-error "+ex.GetType().Name,sw.ElapsedMilliseconds);
+            if(current())Notice("唤醒失败 • "+ex.Message);
+        }finally{waking.Remove(pid);}
+    }
+    async void ObserveInput(int i,IntPtr h,int pid,bool manual,bool appWake,int ticket){
+        var sw=System.Diagnostics.Stopwatch.StartNew();
+        await Task.Delay(650);
+        if(!WindowHealth.SameWindow(h,pid) || Native.GetForegroundWindow()!=h)return;
+        bool ok=await WindowHealth.Responsive(h,pid);
+        if(!WindowHealth.SameWindow(h,pid) || Native.GetForegroundWindow()!=h)return;
+        // Repair a frame already left visible by an earlier external SW_SHOW.
+        // Give a normal restore time to reattach the page. Never retry in a loop.
+        bool current()=>ticket==selection && !opening && (!IsVisible || (manual && stayOpen && repaired==h)) && WindowHealth.SameWindow(h,pid) &&
+            Native.GetForegroundWindow()==h && Profiles.Displayed(h) && WindowHealth.IsWindowEnabled(h);
+        bool eligible()=>current() && InputHealth.SafeToRefocus(h,pid) &&
+            WindowHealth.MayRepair(Native.GetForegroundWindow()==h,Profiles.Displayed(h),WindowHealth.IsWindowEnabled(h),
+                WindowHealth.HasPage(h,pid) && InputHealth.HasInput(h,pid),appWake);
+        if(!current())return;
+        if(ok && InputHealth.StaleCapture(h,pid,out var captured)){
+            await Task.Delay(350);
+            if(current() && InputHealth.StaleCapture(h,pid,out var again) && again==captured &&
+                InputHealth.CancelStaleCapture(h,pid)){
+                WindowHealth.Record(i,"release-stale-capture pid="+pid,sw.ElapsedMilliseconds);
+                WindowHealth.Repaint(h,pid);
+            }
+        }
+        if(ok && eligible()){
+            await Task.Delay(450);
+            if(eligible() && waking.Add(pid)){
+                try{
+                    WindowHealth.Record(i,"repair-input "+InputHealth.State(h,pid),sw.ElapsedMilliseconds);
+                    bool restored=await WindowHealth.Wake(h,pid,()=>Profiles.Launch(i),eligible);
+                    if(restored)restored=await WindowHealth.WaitReady(current,()=>InputHealth.HasInput(h,pid),
+                        ()=>WindowHealth.Responsive(h,pid),1200);
+                    WindowHealth.Record(i,(restored?"page-restored ":"wake-unconfirmed ")+InputHealth.State(h,pid),sw.ElapsedMilliseconds);
+                    if(!restored && WindowHealth.SameWindow(h,pid) && Native.GetForegroundWindow()==h){
+                        InputHealth.Diagnose(i,h,pid,"missing-after-wake");
+                        Notice(Profiles.Names[i]+" 页面仍未就绪，已记录诊断，未结束任务。");
+                    }
+                    if(restored && Native.GetForegroundWindow()==h && !opening && !IsVisible)focus.Schedule(h);
+                }catch(Exception ex){WindowHealth.Record(i,"wake-error "+ex.GetType().Name,sw.ElapsedMilliseconds);Notice("唤醒失败 • "+ex.Message);}
+                finally{waking.Remove(pid);}
+                return;
+            }
+        }
+        if(!current())return;
+        if(!ok || !InputHealth.HasInput(h,pid) || !WindowHealth.HasPage(h,pid)){
+            InputHealth.Diagnose(i,h,pid,ok?"input-missing":"blocked-after-focus");
+            if(manual)Notice(Profiles.Names[i]+" 尚未确认输入焦点，请检查弹窗。已记录状态，未关闭窗口。");
+        }else WindowHealth.Record(i,"followup "+InputHealth.State(h,pid),sw.ElapsedMilliseconds);
+    }
+    [STAThread] static int Main(string[] args) {
+        try {
+            if(args.Contains("--check"))return Check();
+            if(args.Length==2 && args[0]=="--preview"){new Face().Save(args[1]);return 0;}
+            if(args.Contains("--enable-startup")){LoginStart.Set(true);return 0;}
+            using(var m=new Mutex(true,@"Local\GPTWheel.Share.1",out bool created)){
+                if(!created){if(args.Contains("--startup"))return 0; MessageBox.Show("轮盘已在运行。将鼠标移到托盘彩色圆环上可查看快捷键。","GPT 轮盘");return 0;}
+                foreach(string k in Environment.GetEnvironmentVariables().Keys)
+                    if(new[]{"CODEX_","OPENAI_","CHATGPT_","ANTHROPIC_"}.Any(prefix=>k.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)))Environment.SetEnvironmentVariable(k,null);
+                var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
+                var wheel=new Wheel();
+                return app.Run();
+            }
+        }catch(Exception ex){if(args.Contains("--check"))Console.WriteLine(ex);else MessageBox.Show(ex.Message,"GPT 轮盘");return 1;}
+    }
+    static int Check(){
+        Regression.Check();
+        CheckSwitching().GetAwaiter().GetResult();
+        Profiles.CheckLaunch();
+        new RelayWindow(0,false,sample:true).Close();
+        Face.CheckArea();
+        new Face().Warm();
+        var sample=Enumerable.Range(1,Profiles.Count).Select(k=>new IntPtr(k)).ToArray();
+        var order=sample.Reverse().ToArray();
+        for(int i=0;i<Profiles.Count;i++){
+            int expected=i;
+            if(Profiles.DisplayedIndex(sample[i],sample,x=>true,()=>order)!=expected ||
+               Profiles.DisplayedIndex(IntPtr.Zero,sample,x=>x==sample[expected],()=>order)!=expected)
+                throw new Exception("active avatar mapping");
+        }
+        if(Profiles.DisplayedIndex(IntPtr.Zero,sample,x=>false,()=>order)!=-1 ||
+           Profiles.DisplayedIndex(new IntPtr(99),sample,x=>true,()=>order)!=Profiles.Count-1)throw new Exception("window order");
+        var f=new Face();
+        var centers=new[]{new Point(139,113),new Point(277,113),new Point(320,172),new Point(96,172),new Point(208,90),new Point(320,244),new Point(96,244),new Point(277,303),new Point(139,303),new Point(208,326)};
+        if(!centers.Select(f.Index).SequenceEqual(Enumerable.Range(0,Profiles.Count)) ||
+           f.Index(new Point(208,208))!=-1 || f.Index(new Point(2,2))!=-1)throw new Exception("hit testing");
+        if(Profiles.Names.Length!=Profiles.Count || Profiles.Homes.Length!=Profiles.Count)throw new Exception("profile count");
+        if(f.Index(new Point(208,78))!=4 || f.Index(new Point(208,120))!=4 || f.Index(new Point(208,26))!=4)throw new Exception("04 placement");
+        if(f.Index(new Point(381,264))!=5 || f.Index(new Point(35,264))!=6 || f.Index(new Point(315,355))!=7 ||
+           f.Index(new Point(101,355))!=8 || f.Index(new Point(208,390))!=9)throw new Exception("05/06/07/08/09 placement");
+        if(Profiles.Identify("ChatGPT.exe --user-data-dir=other","")!=-1)throw new Exception("unknown window");
+        if(new Quota.Slot{used_percent=13,resets_at=1000}.Left!=null || new Quota.Slot{used_percent=13}.Left!=87)throw new Exception("limits");
+        return 0;
+    }
+    static async Task CheckSwitching(){
+        if(WindowHealth.Mode(false,true)!=WindowHealth.RestoreMode.Hidden ||
+           WindowHealth.Mode(false,false)!=WindowHealth.RestoreMode.Hidden ||
+           WindowHealth.Mode(true,true)!=WindowHealth.RestoreMode.Minimized ||
+           WindowHealth.Mode(true,false)!=WindowHealth.RestoreMode.Activate)
+            throw new Exception("hidden and minimized routes");
+        for(int bits=0;bits<32;bits++){
+            if(WindowHealth.MayRepair((bits&1)!=0,(bits&2)!=0,(bits&4)!=0,(bits&8)!=0,(bits&16)!=0)!=(bits==7))
+                throw new Exception("page recovery guard");
+        }
+        if(await WindowHealth.Wake(IntPtr.Zero,0,()=>throw new Exception("invalid launch"),()=>true))
+            throw new Exception("stale wake");
+        IntPtr target=new IntPtr(1),wheel=new IntPtr(2),original=new IntPtr(3);
+        if(CanFocus(new IntPtr(4),target,wheel,original) ||
+           !CanFocus(original,target,wheel,original) || !CanFocus(wheel,target,wheel,original) ||
+           !CanFocus(target,target,wheel,original))throw new Exception("foreground changed");
+        for(int i=0;i<Profiles.Count;i++){
+            if(WindowFocus.MayMinimize(target,target) || WindowFocus.MayMinimize(IntPtr.Zero,target) ||
+               !WindowFocus.MayMinimize(original,target))throw new Exception("minimize scope");
+        }
+        if(Profiles.Identify("ChatGPT.exe",
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_test\app\ChatGPT.exe")!=0)
+            throw new Exception("default profile with launch flag");
+        int ticks=0,pings=0;
+        bool ok=await WindowHealth.WaitReady(()=>true,()=>++ticks>5,()=>Task.FromResult(++pings>1));
+        if(!ok || pings!=2)throw new Exception("slow window");
+        if(await WindowHealth.WaitReady(()=>true,()=>false,()=>throw new Exception("hidden window ping"),80))
+            throw new Exception("hidden window accepted");
+        if(await WindowHealth.WaitReady(()=>true,()=>true,()=>Task.FromResult(false),80))
+            throw new Exception("unresponsive window accepted");
+        bool valid=true;
+        if(await WindowHealth.WaitReady(()=>valid,()=>true,()=>{valid=false;return Task.FromResult(true);}))
+            throw new Exception("stale window accepted");
+        Console.WriteLine("Switch checks passed: foreground, launch scope, slow restore, hidden, unresponsive, stale window.");
+    }
+}

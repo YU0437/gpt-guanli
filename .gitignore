@@ -1,0 +1,15 @@
+/dist/
+*.exe
+*.pdb
+*.zip
+*.log
+*.mode
+hotkey.txt
+Avatar-*
+relay-*.md
+*.jsonl
+*.sqlite*
+.vs/
+.codex/
+.env
+auth.json

@@ -1,0 +1,375 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Linq;
+using System.Collections.Generic;
+using System.Web.Script.Serialization;
+using System.Globalization;
+using System.Management;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+sealed class Quota {
+    public DateTimeOffset stamp;
+    public Slot shortTerm, week;
+    internal bool Exhausted(long now)=>shortTerm?.LeftAt(now)==0 || week?.LeftAt(now)==0;
+    public class Slot {
+        internal const int FiveHours=300;
+        public double used_percent {get;set;} = double.NaN;
+        public int window_minutes {get;set;}
+        public long? resets_at {get;set;}
+        bool limitReached;
+        internal Slot AsExhausted(){
+            var copy=(Slot)MemberwiseClone();
+            copy.limitReached=true;
+            return copy;
+        }
+        public DateTimeOffset? Reset => resets_at > 0 && resets_at < 253402300800 ? DateTimeOffset.FromUnixTimeSeconds(resets_at.Value).ToLocalTime() : (DateTimeOffset?)null;
+        // Project each window independently without changing the saved usage.
+        bool Expired(long now)=>resets_at>0 && resets_at<253402300800 && resets_at<=now;
+        bool CanRefill=>window_minutes==300 || window_minutes==10080;
+        internal bool EstimatedFull=>CanRefill && Expired(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        // Round up so an exhausted account never displays 0:00 before reset.
+        internal int? RecoveryMinutes(long now){
+            if(window_minutes!=FiveHours || LeftAt(now)!=0 || !Reset.HasValue)return null;
+            long seconds=resets_at.Value-now;
+            if(seconds<=0 || seconds>window_minutes*60)return null;
+            return (int)((seconds+59)/60);
+        }
+        internal long NextUpdate(long now){
+            if(!(resets_at>now))return long.MaxValue;
+            long reset=resets_at.Value;
+            // The countdown changes on the reset's second, not at :00.
+            if(RecoveryMinutes(now) is int minutes)return reset-(minutes-1)*60;
+            if(window_minutes==FiveHours && LeftAt(now)==0 && Reset.HasValue)return reset-FiveHours*60;
+            return reset;
+        }
+        internal double? LeftAt(long now){
+            if(Expired(now))return CanRefill?100:(double?)null;
+            if(limitReached)return 0;
+            return used_percent>=0 && used_percent<=100?100-used_percent:(double?)null;
+        }
+        public double? Left=>LeftAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        public string Display=>Left is double left?left.ToString("0.#")+"%":"—";
+    }
+    public class Limits {
+        public string limit_id {get;set;}
+        public Slot primary {get;set;}
+        public Slot secondary {get;set;}
+        public Slot Get(int minutes) => new[]{primary,secondary}.FirstOrDefault(x=>x?.window_minutes == minutes);
+    }
+    public class Failure {
+        public string codex_error_info {get;set;}
+    }
+    public class Payload : Failure {
+        public string type {get;set;}
+        public Limits rate_limits {get;set;}
+        public Failure error {get;set;}
+    }
+    public class Entry {
+        public string timestamp {get;set;}
+        public string type {get;set;}
+        public Payload payload {get;set;}
+    }
+    static Quota Parse(string line,ref DateTimeOffset? blocked) {
+        if (!line.Contains("\"rate_limits\"") && !line.Contains("\"usage_limit_exceeded\"")) return null;
+        try {
+            var e = new JavaScriptSerializer().Deserialize<Entry>(line);
+            var p=e?.payload;
+            DateTimeOffset t;
+            if(e?.type!="event_msg" || p==null || !DateTimeOffset.TryParse(e.timestamp,out t))return null;
+            if((p.type=="task_complete" && p.error?.codex_error_info=="usage_limit_exceeded") ||
+               (p.type=="error" && p.codex_error_info=="usage_limit_exceeded")){
+                blocked=t.ToLocalTime();
+                return null;
+            }
+            var l=p.rate_limits;
+            if(p.type!="token_count" || l?.limit_id!="codex")return null;
+            var q=new Quota { stamp=t.ToLocalTime(), shortTerm=l.Get(300), week=l.Get(10080) };
+            return q.week==null && q.shortTerm==null ? null : q;
+        } catch (Exception) { return null; }
+    }
+    // The final usage sample can still say 99% just before a limit error.
+    // Only correct the unambiguous window in the same rollout, and never
+    // mutate a published sample (the wheel compares references on refresh).
+    static Quota ApplyLimit(Quota q,DateTimeOffset? blocked){
+        if(q==null || !blocked.HasValue || blocked.Value<q.stamp ||
+           blocked.Value-q.stamp>TimeSpan.FromMinutes(1))return q;
+        long now=blocked.Value.ToUnixTimeSeconds();
+        if(q.Exhausted(now))return q;
+        bool NearLimit(Slot s)=>s?.Reset>blocked && s.used_percent>=99 && s.used_percent<100;
+        bool five=NearLimit(q.shortTerm),weekly=NearLimit(q.week);
+        if(five==weekly)return q;
+        return new Quota{stamp=blocked.Value,shortTerm=five?q.shortTerm.AsExhausted():q.shortTerm,
+            week=weekly?q.week.AsExhausted():q.week};
+    }
+    // A writer can keep a file open for hours. Directory timestamps and
+    // enumerated sizes may lag live appends, so check the open handle.
+    sealed class Sample {
+        internal long length,modified,created,boundary;
+        internal DateTime checkedAt;
+        internal Quota quota;
+    }
+    static readonly Dictionary<string,Sample> samples=new Dictionary<string,Sample>(StringComparer.OrdinalIgnoreCase);
+    static Quota LatestInFile(string path,byte[] chunk){
+        using(var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
+            long size=f.Length;
+            long modified=File.GetLastWriteTimeUtc(path).Ticks;
+            Sample old;
+            var now=DateTime.UtcNow;
+            bool recent=samples.TryGetValue(path,out old) && now-old.checkedAt<TimeSpan.FromSeconds(45);
+            if(recent && size==old.length && modified==old.modified)return old.quota;
+            long created=File.GetCreationTimeUtc(path).Ticks;
+            // Re-read the unfinished last line on append. A truncated, replaced
+            // or periodically rechecked file always gets a full reverse scan.
+            bool append=recent && size>old.length && created==old.created && old.boundary>0;
+            long floor=append?old.boundary:0;
+            long boundary;
+            var result=Tail(f,size,chunk,floor,append?old.quota:null,out boundary);
+            if(samples.Count>=4096)samples.Clear();
+            samples[path]=new Sample{length=size,modified=modified,created=created,boundary=boundary,
+                checkedAt=append?old.checkedAt:now,quota=result};
+            return result;
+        }
+    }
+    // Traverse complete lines backwards. Huge non-event lines are skipped
+    // without materializing them. Only decode candidate event metadata.
+    static readonly byte[] token=Encoding.ASCII.GetBytes("\"token_count\"");
+    static readonly byte[] complete=Encoding.ASCII.GetBytes("\"task_complete\"");
+    static readonly byte[] error=Encoding.ASCII.GetBytes("\"error\"");
+    static bool Candidate(byte[] chunk,int start,int len,byte[] carry,byte[] marker){
+        int total=Math.Min(150,len+(carry?.Length??0));
+        for(int i=0;i<=total-marker.Length;i++){
+            int j=0;
+            while(j<marker.Length && (i+j<len?chunk[start+i+j]:carry[i+j-len])==marker[j])j++;
+            if(j==marker.Length)return true;
+        }
+        return false;
+    }
+    static Quota Tail(FileStream f,long end,byte[] chunk,long floor,Quota previous,out long boundary) {
+        DateTimeOffset? blocked=null;
+        byte[] carry=null;
+        bool tooLong=false;
+        boundary=floor;
+        while(end>floor) {
+            int n=(int)Math.Min(chunk.Length,end-floor);
+            end-=n;
+            f.Position=end;
+            int got=0;
+            while(got<n){
+                int k=f.Read(chunk,got,n-got);
+                if(k==0)throw new EndOfStreamException();
+                got+=k;
+            }
+            int last=n;
+            while(last>0){
+                int sep=Array.LastIndexOf(chunk,(byte)10,last-1,last);
+                if(boundary==floor && sep>=0)boundary=end+sep+1;
+                int start=sep+1;
+                int len=last-start;
+                int total=len+(carry?.Length??0);
+                if(sep<0 && end>floor){
+                    if(total>32768)tooLong=true;
+                    if(!tooLong){
+                        var joined=new byte[total];
+                        Buffer.BlockCopy(chunk,0,joined,0,len);
+                        if(carry!=null)Buffer.BlockCopy(carry,0,joined,len,carry.Length);
+                        carry=joined;
+                    }
+                    break;
+                }
+                if(!tooLong && total>0 && total<=32768 &&
+                   (len==0?carry[0]:chunk[start])==(byte)'{' &&
+                   (Candidate(chunk,start,len,carry,token) || Candidate(chunk,start,len,carry,complete) ||
+                    Candidate(chunk,start,len,carry,error))){
+                    string line=Encoding.UTF8.GetString(chunk,start,len);
+                    if(carry!=null)line+=Encoding.UTF8.GetString(carry);
+                    var q=Parse(line,ref blocked);
+                    if(q!=null)return ApplyLimit(q,blocked);
+                }
+                carry=null;tooLong=false;last=sep;
+            }
+        }
+        return ApplyLimit(previous,blocked);
+    }
+    public static Quota Read(string home)=>Read(home,false);
+    internal static Quota Read(string home,bool strict){
+        lock(samples)return ReadCore(home,strict);
+    }
+    static Quota ReadCore(string home,bool strict) {
+        Quota best=null;
+        byte[] chunk=new byte[32768];
+        foreach(var folder in new[]{"sessions","archived_sessions"}){
+            string path=Path.Combine(home,folder);
+            if(!Directory.Exists(path))continue;
+            try {
+                foreach(string file in Directory.EnumerateFiles(path,"rollout-*.jsonl",SearchOption.AllDirectories)){
+                    try{
+                        var q=LatestInFile(file,chunk);
+                        if(q!=null && (best==null || q.stamp>best.stamp))best=q;
+                    }catch(IOException) when(!strict){}catch(UnauthorizedAccessException) when(!strict){}
+                }
+            }catch(IOException) when(!strict){}catch(UnauthorizedAccessException) when(!strict){}
+        }
+        return best;
+    }
+}
+// Published maps are immutable. A PID alone is not a stable window identity.
+sealed class ProfileMap : Dictionary<int,int> {
+    readonly Dictionary<int,long> starts=new Dictionary<int,long>();
+    readonly Stopwatch age=Stopwatch.StartNew();
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,int id);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process,out long created,out long exit,out long kernel,out long user);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,int flags,StringBuilder path,ref int size);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    static long Started(int pid,bool checkName=false){
+        IntPtr p=OpenProcess(0x1000,false,pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if(p==IntPtr.Zero)return 0;
+        try{
+            long start,exit,kernel,user;
+            if(!GetProcessTimes(p,out start,out exit,out kernel,out user) || !GetExitCodeProcess(p,out uint code) || code!=259)return 0;
+            if(checkName){
+                int n=1024;
+                var path=new StringBuilder(n);
+                if(!QueryFullProcessImageName(p,0,path,ref n) ||
+                   !path.ToString().EndsWith(@"\ChatGPT.exe",StringComparison.OrdinalIgnoreCase))return 0;
+            }
+            return start;
+        }finally{CloseHandle(p);}
+    }
+    internal static bool IsChatGPT(int pid)=>Started(pid,true)!=0;
+    internal void Remember(int pid,int index){
+        long start=Started(pid,true);
+        if(start==0)return;
+        starts[pid]=start;
+        this[pid]=index;
+    }
+    internal bool Live(int pid)=>starts.TryGetValue(pid,out long start) && start==Started(pid);
+    internal bool Fresh=>age.ElapsedMilliseconds<4000 && Keys.All(Live);
+    internal long[] StartSeconds(){
+        var times=Enumerable.Repeat(long.MaxValue,Profiles.Count).ToArray();
+        foreach(var entry in this){
+            if(!Live(entry.Key))continue;
+            var t=DateTimeOffset.FromFileTime(starts[entry.Key]).ToUnixTimeSeconds();
+            times[entry.Value]=Math.Min(times[entry.Value],t);
+        }
+        return times;
+    }
+}
+static partial class Profiles {
+    static string Local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    static string User=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    static string Root=Path.Combine(Local,@"Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\GPTWheelProfiles");
+    public const int Count=10;
+    public static readonly string[] Names=Enumerable.Range(0,Count)
+        .Select(i=>i==0?"默认":"窗口 "+i.ToString("D2")).ToArray();
+    public static readonly string[] Homes=Enumerable.Range(0,Count)
+        .Select(i=>i==0?Path.Combine(User,".codex"):Path.Combine(Root,"Account-"+i.ToString("D2"),"codex")).ToArray();
+    public static int Identify(string cmd,string exe) {
+        if(string.IsNullOrWhiteSpace(cmd) || cmd.Contains("--type="))return -1;
+        var m=System.Text.RegularExpressions.Regex.Match(cmd,"--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|(\\S+))",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if(!m.Success)return !cmd.Contains("--user-data-dir") && exe!=null && exe.IndexOf(@"\WindowsApps\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)>=0 ? 0:-1;
+        var dir=(m.Groups[1].Value+m.Groups[2].Value).TrimEnd('\\');
+        for(int i=1;i<Count;i++){
+            var suffix=@"Account-0"+i+@"\desktop-data";
+            if(dir.Equals(Path.Combine(Root,suffix),StringComparison.OrdinalIgnoreCase))return i;
+        }
+        return -1;
+    }
+    public static ProfileMap Processes() {
+        var map=new ProfileMap();
+        using(var search=new ManagementObjectSearcher("SELECT ProcessId,CommandLine,ExecutablePath FROM Win32_Process WHERE Name='ChatGPT.exe'")){
+            search.Options.Timeout=TimeSpan.FromSeconds(2);
+            using(var rows=search.Get())
+            foreach(ManagementObject p in rows)using(p) {
+                int i=Identify((string)p["CommandLine"],(string)p["ExecutablePath"]);
+                if(i>=0)map.Remember(Convert.ToInt32(p["ProcessId"]),i);
+            }
+        }
+        return map;
+    }
+    // Share an in-flight query between the wheel, focus watcher and badges.
+    // A stalled WMI provider must not lock out future wheel interactions.
+    static readonly object queryLock=new object();
+    static Task<ProfileMap> query;
+    static ProfileMap cached;
+    public static async Task<ProfileMap> ProcessesAsync(int requested=-1,bool force=false){
+        Task<ProfileMap> pending;
+        lock(queryLock){
+            // A known, still-live target can be switched while discovery runs.
+            if(!force && cached!=null && ((requested<0 && cached.Fresh) ||
+                (requested>=0 && cached.Any(p=>p.Value==requested && cached.Live(p.Key)))))return cached;
+            if(query==null || query.IsCompleted)query=Task.Run(()=>{
+                var fresh=Processes();
+                lock(queryLock)cached=fresh;
+                return fresh;
+            });
+            pending=query;
+        }
+        if(await Task.WhenAny(pending,Task.Delay(2500)).ConfigureAwait(false)!=pending)
+            throw new TimeoutException("读取窗口列表超时，请稍后再试。");
+        return await pending.ConfigureAwait(false);
+    }
+    [DllImport("dwmapi.dll")]
+    static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size);
+    internal static bool Displayed(IntPtr h){
+        if(h==IntPtr.Zero || !Native.IsWindowVisible(h) || Native.IsIconic(h))return false;
+        int cloaked;
+        return DwmGetWindowAttribute(h,14,out cloaked,sizeof(int))!=0 || cloaked==0;
+    }
+    // The wheel (or the notification area) can have focus while a GPT window
+    // remains on screen. Use the captured foreground first, then front-to-back order.
+    internal static int DisplayedIndex(IntPtr foreground,IntPtr[] windows,Func<IntPtr,bool> visible,Func<IntPtr[]> order){
+        int direct=Array.IndexOf(windows,foreground);
+        if(foreground!=IntPtr.Zero && direct>=0 && visible(foreground))return direct;
+        foreach(var h in order()){
+            if(h==IntPtr.Zero)continue;
+            int i=Array.IndexOf(windows,h);
+            if(i>=0 && visible(h))return i;
+        }
+        return -1;
+    }
+    public static int DisplayedIndex(IntPtr foreground,ProfileMap map){
+        int front=-1;
+        var windows=Windows(map,(h,i)=>{if(front<0 && Displayed(h))front=i;});
+        int direct=Array.IndexOf(windows,foreground);
+        return direct>=0 && Displayed(foreground)?direct:front;
+    }
+    public static IntPtr[] Windows(ProfileMap map,Action<IntPtr,int> visit=null) {
+        var result=new IntPtr[Count];
+        if(map.Count==0)return result;
+        var name=new StringBuilder(80);
+        Native.EnumWindows((h,l)=>{
+            int id,index;
+            Native.GetWindowThreadProcessId(h,out id);
+            if(!map.TryGetValue(id,out index) || Native.GetWindow(h,4)!=IntPtr.Zero)return true;
+            if(Native.GetClassName(h,name,80)==0 || name.ToString()!="Chrome_WidgetWin_1" ||
+               Native.GetWindowTextLength(h)==0 || (Native.GetWindowLong(h,-20)&128)!=0 || !map.Live(id))return true;
+            visit?.Invoke(h,index);
+            var previous=result[index];
+            if(previous==IntPtr.Zero || (!Displayed(previous) && (Displayed(h) ||
+               (!Native.IsWindowVisible(previous) && Native.IsWindowVisible(h)))))result[index]=h;
+            return true;
+        },IntPtr.Zero);
+        return result;
+    }
+}
+static class Native {
+    public delegate bool Visitor(IntPtr hwnd,IntPtr state);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(Visitor visitor,IntPtr data);
+    [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,int rel);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h,StringBuilder cls,int size);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h,int index);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h,int cmd);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h,int id,int mod,int key);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h,int id);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
+}

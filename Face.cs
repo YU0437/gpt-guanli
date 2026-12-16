@@ -1,0 +1,666 @@
+using System;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+
+sealed class Face : FrameworkElement {
+    public const int Size=416;
+    const double C=Size/2;
+    static readonly string[] Ink={"#00866D","#2169DF","#8247DE","#D8326D","#BE5909","#007F9E","#936000","#497510","#BF4435","#4950BC"};
+    static readonly string[] Light={"#55E7BC","#73CBFF","#DD9FFF","#FF9FBD","#FFCB76","#71E5F7","#FFE677","#BEF578","#FFA995","#ABB5FF"};
+    static readonly string[] Mid={"#0AB892","#4786FE","#A271FB","#F26090","#F59135","#0EB8D8","#DFAD11","#88BD3D","#F3705B","#727DF6"};
+    static readonly string[] FillTop={"#B0F2DA","#B3DCFF","#E0C8FF","#FFC7DA","#FFDEAD","#BBF5FF","#FFF6B2","#E3F9B9","#FFD5CA","#D8DEFF"};
+    static readonly string[] FillEnd={"#63DBB7","#83B9FF","#C0A0FF","#FF91B3","#FFB461","#6BDBEE","#FFDC51","#B2E569","#FF9982","#A0ABFF"};
+    static readonly string[] FillDark={"#16594F","#214B85","#513780","#863456","#81471D","#13546B","#695618","#405A21","#873E33","#353D82"};
+    internal static ImageSource Portrait(int i,bool gray=false){
+        var art=new DrawingGroup();
+        using(var d=art.Open()){
+            d.DrawEllipse(gray?Fade("#999999","#474747"):Fade(Mid[i],Ink[i],65),null,new Point(26,26),26,26);
+            if(i==0){
+                d.DrawEllipse(Paint("#FFFFFF"),null,new Point(26,18.5),7.1,7.1);
+                d.DrawRoundedRectangle(Paint("#FFFFFF"),null,new Rect(13,28,26,12),6,6);
+            }else Text(d,i.ToString("D2",CultureInfo.InvariantCulture),26,25,23,"#FFFFFF",true);
+        }
+        var image=new DrawingImage(art);
+        image.Freeze();
+        return image;
+    }
+    const double Sweep=360.0/Profiles.Count;
+    static readonly int[] Slots={9,1,2,8,0,3,7,4,6,5};
+    static readonly double[] Angles=Slots.Select(slot=>-90+(slot-.5)*Sweep).ToArray();
+    static readonly int[] BySlot=Enumerable.Range(0,Profiles.Count).OrderBy(i=>Slots[i]).ToArray();
+    readonly double[] start=new double[Profiles.Count],span=new double[Profiles.Count];
+    readonly Matrix[] inverse=new Matrix[Profiles.Count];
+    readonly Geometry[] hits=new Geometry[Profiles.Count];
+    int[] order=BySlot;
+    int compactMask=-1,weeklyMask;
+    int liveMask;
+    internal int openMask {
+        get=>liveMask;
+        set{
+            if(value==liveMask)return;
+            liveMask=value;
+            SyncMotion();
+            InvalidateVisual();
+        }
+    }
+    internal bool HideEmpty {get;private set;}
+    internal bool centerHot;
+    internal static bool Center(Point p)=>(p-new Point(C,C)).LengthSquared<=61*61;
+    public Face(){
+        ArrangeSectors(0);
+        IsVisibleChanged+=(s,e)=>SyncMotion();
+    }
+    internal void Filter(bool hide){
+        if(HideEmpty==hide)return;
+        HideEmpty=hide;
+        ArrangeSectors(compactMask);
+        InvalidateVisual();
+    }
+    bool Compact(int i)=>(compactMask & (1<<i))!=0;
+    bool WeeklyEmpty(int i)=>(weeklyMask & (1<<i))!=0;
+    internal bool ExitOnRightClick(int i,bool shift)=>!shift && Compact(i);
+    internal bool Reflow(long now){
+        int mask=0,weekly=0;
+        for(int i=0;i<Profiles.Count;i++){
+            var q=quotas[i];
+            if(q?.Exhausted(now)==true)mask|=1<<i;
+            if(q?.week?.LeftAt(now)==0)weekly|=1<<i;
+        }
+        if(weeklyMask!=weekly){
+            weeklyMask=weekly;
+            if(mask==compactMask)SyncMotion();
+        }
+        if(mask==compactMask)return false;
+        ArrangeSectors(mask);
+        return true;
+    }
+    void ArrangeSectors(int mask){
+        compactMask=mask;
+        int empty=BySlot.Count(Compact),available=Profiles.Count-empty;
+        // Cap the largest sector at a quarter circle, even with one usable account.
+        double narrow=empty==0?Sweep:Math.Max(30,(360.0-90*available)/empty);
+        double wide=available==0?Sweep:(360-empty*narrow)/available;
+        double angle=-90-Sweep/2;
+        order=BySlot;
+        if(HideEmpty && empty>0){
+            order=BySlot.Where(i=>!Compact(i)).ToArray();
+            wide=available==0?0:360.0/available;
+            angle=-90-wide/2;
+        }else if(empty>0 && available>0){
+            // Center one contiguous bank at six o'clock. Clockwise across the
+            // bottom runs right to left, so reverse the profile numbers there.
+            angle=-90-wide*available/2;
+            var usable=BySlot.Where(i=>!Compact(i)).ToArray();
+            // Rotate the existing clockwise order to keep familiar positions.
+            // If 04 is available, reserve one of the positions nearest the top.
+            double best=double.MaxValue;
+            int rotation=0;
+            for(int k=0;k<available;k++){
+                double score=0;
+                for(int j=0;j<available;j++){
+                    int id=usable[(j+k)%available];
+                    double shift=Math.IEEERemainder(angle+(j+.5)*wide-(Angles[id]+Sweep/2),360);
+                    score+=shift*shift*(Slots[id]==0?100:1);
+                }
+                if(score<best){best=score;rotation=k;}
+            }
+            order=usable.Skip(rotation).Concat(usable.Take(rotation))
+                .Concat(BySlot.Where(Compact).OrderByDescending(i=>i)).ToArray();
+        }
+        LayoutSectors(angle,narrow,wide);
+    }
+    internal string relayAction;
+    internal void RelayTargets(Quota[] data,int[] targets){
+        quotas=data;order=targets;compactMask=weeklyMask=0;
+        hover=-1;active=order.Length>0?order[0]:-1;
+        double width=360.0/Math.Max(1,order.Length);
+        LayoutSectors(order.Length==2?-90:-90-width/2,width,width);
+        InvalidateVisual();
+    }
+    void LayoutSectors(double angle,double narrow,double wide){
+        Array.Clear(span,0,span.Length);
+        Array.Clear(hits,0,hits.Length);
+        foreach(int i in order){
+            start[i]=angle;
+            span[i]=Compact(i)?narrow:wide;
+            hits[i]=Tile(190,span[i]);
+            inverse[i]=new RotateTransform(-angle,C,C).Value;
+            angle+=span[i];
+        }
+        if(hover>=0 && hits[hover]==null)hover=-1;
+        Array.Clear(sectors,0,sectors.Length);
+        SyncMotion();
+    }
+    // One normal and one hover drawing per sector. Replacing a drawing releases
+    // its previous data, even if the percentages change on every refresh.
+    sealed class Sector {
+        internal bool dark,active;
+        internal Point avatar;
+        internal double? left,week;
+        internal int? minutes;
+        internal DrawingGroup art;
+    }
+    readonly Sector[] sectors=new Sector[2*Profiles.Count];
+    public Quota[] quotas=new Quota[Profiles.Count];
+    public int hover=-1, active=-1;
+    public bool dark;
+    public int[] running=new int[Profiles.Count];
+    public bool[] completed=new bool[Profiles.Count];
+    public bool[] failed=new bool[Profiles.Count];
+    void Badge(DrawingContext d,int i,double x,double y,bool hot){
+        int count=running[i];
+
+        string text=count>99?"99+":count.ToString();
+        double w=count<10?21:count<100?26:32;
+        bool gray=WeeklyEmpty(i);
+        var edge=Paint(dark?(gray?"#222222":"#252832"):"#FFFFFF");
+        double scale=AvatarScale(i,hot);
+        double cx=x+20*scale,cy=y-20*scale;
+        if(completed[i]){
+            var point=new Point(cx,y+19*scale);
+            d.DrawEllipse(Paint("#FFFFFF"),new Pen(edge,1.5),point,8,8);
+            d.DrawEllipse(Paint(gray?"#BDBDBD":"#11B969"),null,point,6.7,6.7);
+        }
+        if(failed[i]){
+            var point=new Point(x-20*scale,y+19*scale);
+            d.DrawEllipse(Paint("#FFFFFF"),new Pen(edge,1.5),point,8,8);
+            d.DrawEllipse(Paint(gray?"#333333":"#D65400"),null,point,6.7,6.7);
+            Text(d,"!",point.X,point.Y-.4,11,"#FFFFFF",true);
+        }
+        if(count<0)Text(d,"?",cx,cy,13,gray?Silver:Muted,true);
+        if(count<=0)return;
+        d.DrawRoundedRectangle(Paint(gray?"#000000":"#430A1C",.14),null,new Rect(cx-w/2-1,cy-10,w+2,24),12,12);
+        d.DrawRoundedRectangle(Paint(gray?"#444444":"#E92343"),new Pen(edge,2),new Rect(cx-w/2,cy-10.5,w,21),10.5,10.5);
+        Text(d,text,cx,cy-.5,count>99?11:13,"#FFFFFF",true);
+    }
+    static readonly Dictionary<(string,double),SolidColorBrush> brushes=new Dictionary<(string,double),SolidColorBrush>();
+    static Color Col(string s)=>(Color)ColorConverter.ConvertFromString(s);
+    static SolidColorBrush Paint(string color,double a=1) {
+        if(!brushes.TryGetValue((color,a),out var b)){
+            b=new SolidColorBrush(Col(color)){Opacity=a};b.Freeze();
+            brushes[(color,a)]=b;
+        }
+        return b;
+    }
+    static LinearGradientBrush Fade(string a,string b,double degree=70) {
+        var g=new LinearGradientBrush(Col(a),Col(b),degree);g.Freeze();return g;
+    }
+    static Point P(double r,double degrees) {
+        var a=degrees*Math.PI/180;
+        return new Point(C+Math.Cos(a)*r,C+Math.Sin(a)*r);
+    }
+    static readonly Dictionary<(double,double),Geometry> tiles=new Dictionary<(double,double),Geometry>();
+    static Geometry Tile(double r,double width) {
+        if(tiles.TryGetValue((r,width),out var cached))return cached;
+        if(width==360){
+            var center=new Point(C,C);
+            var ring=new CombinedGeometry(GeometryCombineMode.Exclude,
+                new EllipseGeometry(center,r,r),new EllipseGeometry(center,67,67));
+            ring.Freeze();tiles[(r,width)]=ring;return ring;
+        }
+        var g=new StreamGeometry();
+        using(var s=g.Open()){
+            // Polar offsets keep the gutters the same width on both sides.
+            Point Edge(double dist,double margin,bool far=false){
+                double angle=Math.Atan2(margin,dist)*180/Math.PI;
+                return P(Math.Sqrt(dist*dist+margin*margin),far?width-angle:angle);
+            }
+            s.BeginFigure(Edge(79,3),true,true);
+            s.LineTo(Edge(r-17,3),true,false);
+            s.QuadraticBezierTo(Edge(r,3),Edge(r-1.1,20),true,false);
+            s.ArcTo(Edge(r-1.1,20,true),new Size(r,r),0,false,SweepDirection.Clockwise,true,false);
+            s.QuadraticBezierTo(Edge(r,3,true),Edge(r-17,3,true),true,false);
+            s.LineTo(Edge(79,3,true),true,false);
+            s.QuadraticBezierTo(Edge(67,3,true),Edge(65,15,true),true,false);
+            s.ArcTo(Edge(65,15),new Size(67,67),0,false,SweepDirection.Counterclockwise,true,false);
+            s.QuadraticBezierTo(Edge(67,3),Edge(79,3),true,false);
+        }
+        g.Freeze();tiles[(r,width)]=g;return g;
+    }
+    static readonly Dictionary<(double,double),Geometry> fills=new Dictionary<(double,double),Geometry>();
+    // The gutter and corner radii remove more area near the axes. Measure the actual
+    // tile intersection so a percentage describes area even near 0 and 100.
+    static Geometry Slice(Geometry tile,double angle) {
+        var wedge=new StreamGeometry();
+        using(var s=wedge.Open()){
+            s.BeginFigure(new Point(C,C),true,true);
+            s.LineTo(P(300,0),true,false);
+            if(angle>0)s.ArcTo(P(300,angle),new Size(300,300),0,angle>180,SweepDirection.Clockwise,true,false);
+        }
+        return Geometry.Combine(tile,wedge,GeometryCombineMode.Intersect,null,.03,ToleranceType.Absolute);
+    }
+    static double Area(Geometry g)=>g.GetArea(.03,ToleranceType.Absolute);
+    static Geometry Fill(double percent,double width) {
+        if(percent<=0)return Geometry.Empty;
+        var tile=Tile(172,width);
+        if(percent>=100)return tile;
+        Geometry g;
+        if(fills.TryGetValue((width,percent),out g))return g;
+        double lo=0,hi=width,goal=Area(tile)*percent/100;
+        for(int k=0;k<15;k++){
+            double angle=(lo+hi)/2;
+            g=Slice(tile,angle);
+            if(Area(g)<goal)lo=angle;else hi=angle;
+        }
+        if(fills.Count>=256)fills.Clear();
+        g.Freeze();fills[(width,percent)]=g;return g;
+    }
+    internal static void CheckArea(){
+        foreach(double width in new[]{30.0,Sweep,60,67.5,72,80,90,120,180,360})
+        foreach(double n in new double[]{0,1,10,25,50,57,75,99,100}){
+            var measured=Area(Fill(n,width))*100/Area(Tile(172,width));
+            if(Math.Abs(measured-n)>.05)throw new Exception("area "+n+" / "+measured);
+        }
+    }
+    static void Arc(DrawingContext d,double r,double a,double degrees,string color,double thickness,double opacity){
+        if(degrees<=0)return;
+        var g=new StreamGeometry();
+        using(var s=g.Open()){
+            s.BeginFigure(P(r,a),false,false);
+            s.ArcTo(P(r,a+degrees),new Size(r,r),0,degrees>180,SweepDirection.Clockwise,true,false);
+        }
+        var p=new Pen(Paint(color,opacity),thickness){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
+        d.DrawGeometry(null,p,g);
+    }
+    static readonly FontFamily font=new FontFamily("Segoe UI Variable Display, Microsoft YaHei UI");
+    static readonly Typeface regular=new Typeface(font,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
+    static readonly Typeface strong=new Typeface(font,FontStyles.Normal,FontWeights.SemiBold,FontStretches.Normal);
+    static void Text(DrawingContext d,string text,double x,double y,double size,string color,bool bold=false,int align=0){
+        var t=new FormattedText(text,CultureInfo.GetCultureInfo("zh-CN"),FlowDirection.LeftToRight,
+            bold?strong:regular,
+            size,Paint(color),1.0);
+        d.DrawText(t,new Point(x-(align==0?t.Width/2:align<0?0:t.Width),y-t.Height/2));
+    }
+    double AvatarScale(int i,bool hot)=>i==active?(hot?1.115:1.08):(hot?1.045:1);
+    void Mark(DrawingContext d,int i,double x,double y,bool hot) {
+        bool gray=WeeklyEmpty(i);
+        d.PushTransform(new TranslateTransform(x,y));
+        double zoom=AvatarScale(i,hot);
+        d.PushTransform(new ScaleTransform(zoom,zoom));
+        var center=new Point(0,0);
+        if(i==active){
+            // Keep the active halo independent of sector fill, hover and task status.
+            var glow=new RadialGradientBrush();
+            var clear=Col(gray?Silver:Mid[i]);
+            glow.GradientStops.Add(new GradientStop(clear,.66));
+            clear.A=0;
+            glow.GradientStops.Add(new GradientStop(clear,1));
+            glow.Opacity=dark?.85:.62;
+            d.DrawEllipse(glow,null,center,41,41);
+            d.DrawEllipse(Paint(dark?(gray?"#202020":"#202632"):"#FFFFFF"),null,center,32.7,32.7);
+            d.DrawEllipse(gray?Fade("#FFFFFF","#757575",58):Fade(dark?Light[i]:Mid[i],dark?Mid[i]:Ink[i],58),null,center,31.7,31.7);
+        }else{
+            d.DrawEllipse(Paint(gray?"#000000":"#102341",.13),null,new Point(0,1.7),28,28);
+        }
+        d.DrawEllipse(Paint("#FFFFFF"),null,center,28,28);
+        d.PushClip(new EllipseGeometry(center,26,26));
+        d.DrawImage(Portrait(i,gray),new Rect(-26,-26,52,52));
+        d.Pop();
+        d.Pop();d.Pop();
+    }
+    // One shared WPF animation drives the glow. Badge and sector drawings
+    // never need to be regenerated for an animation frame.
+    readonly RotateTransform spin=new RotateTransform();
+    readonly DrawingGroup[] trails=new DrawingGroup[Profiles.Count*4];
+    bool Lit(int i)=>hits[i]!=null && (openMask & (1<<i))!=0;
+    void SyncMotion(){
+        bool run=IsVisible && order.Any(Lit);
+        if(run==spin.HasAnimatedProperties)return;
+        if(!run){spin.BeginAnimation(RotateTransform.AngleProperty,null);return;}
+        var turn=new DoubleAnimation(0,360,TimeSpan.FromSeconds(4.6)){RepeatBehavior=RepeatBehavior.Forever};
+        Timeline.SetDesiredFrameRate(turn,24);
+        spin.BeginAnimation(RotateTransform.AngleProperty,turn);
+    }
+    DrawingGroup Trail(int i){
+        int key=i+Profiles.Count*((dark?1:0)+(WeeklyEmpty(i)?2:0));
+        if(trails[key]!=null)return trails[key];
+        var art=new DrawingGroup();
+        var color=Col(Accent(i));
+        var clear=color;clear.A=0;
+        var stroke=new LinearGradientBrush(clear,color,new Point(0,0),new Point(1,0));
+        stroke.GradientStops.Add(new GradientStop(color,.84));
+        var arc=Geometry.Parse("M -27,-13.65 A 30.25,30.25 0 0 1 27,-13.65");
+        using(var d=art.Open()){
+            d.PushTransform(new RotateTransform(i*53));
+            d.DrawEllipse(null,new Pen(Paint(Accent(i),.18),1.2),new Point(),30.25,30.25);
+            foreach(double w in new[]{6.5,2.3}){
+                d.PushOpacity(w>3?.16:.82);
+                d.DrawGeometry(null,new Pen(stroke,w){EndLineCap=PenLineCap.Round},arc);
+                d.Pop();
+            }
+            d.DrawEllipse(Paint("#FFFFFF",.94),new Pen(Paint(Accent(i),.76),.9),new Point(27,-13.65),1.9,1.9);
+            d.Pop();
+        }
+        art.Freeze();return trails[key]=art;
+    }
+    double SectorScale(int i)=>Compact(i)?.59:Math.Min(1,span[i]/45);
+    // Keep text horizontal. On the two sides there is room beside the avatar.
+    (Point avatar,Point label,Point battery) AccountLayout(int i){
+        double angle=start[i]+span[i]/2;
+        if(!Compact(i)){
+            double scale=SectorScale(i);
+            var p=P(118+18*(1-scale),angle);
+            return (new Point(p.X,p.Y-(i==active?15:12)*scale),new Point(p.X,p.Y+30*scale),new Point());
+        }
+        double dy=Math.Sin(angle*Math.PI/180);
+        bool side=Math.Abs(dy)<.51;
+        var avatar=P(side?93:dy>0?103:145,angle);
+        var info=P(dy<-.51?105:141,angle);
+        if(!side){
+            avatar.Y-=dy>0 && dy<.8?6:1;
+            if(dy>0)info.Y+=2;
+        }
+        return (avatar,new Point(info.X,info.Y-9),new Point(info.X,info.Y+9));
+    }
+    static readonly Geometry bolt=Geometry.Parse("M -11,-9 L -16,-3 -13,-3 -14,1 -9,-5 -12,-5 Z");
+    static readonly string[] rainbowDark={"#FF596F","#FF9A43","#FFE04B","#51E683","#35D8F7","#668FFF","#CB81FF"};
+    static readonly string[] rainbowLight={"#E5254A","#F66F0C","#E7AE00","#12AC55","#00A9CD","#3366EF","#9D43ED"};
+    void Recovery(DrawingContext d,Point center,int? minutes,bool weekly){
+        d.PushTransform(new TranslateTransform(center.X,center.Y));
+        if(weekly){
+            d.DrawRoundedRectangle(Paint(dark?"#161616":"#FFFFFF",.86),null,new Rect(-20,-7.5,40,15),5,5);
+            Text(d,"周用尽",0,-.5,10.5,Silver,true);
+        }else if(minutes==null){
+            Text(d,"待重置",0,0,10.5,Muted,true);
+        }else{
+            int m=minutes.Value;
+            d.DrawGeometry(Paint(dark?"#FFDC56":"#CB7100"),null,bolt);
+            Text(d,$"{m/60}:{m%60:00}",4,-4.5,11.5,Primary,true);
+            var colors=dark?rainbowDark:rainbowLight;
+            double charged=colors.Length*(1.0-(double)m/Quota.Slot.FiveHours);
+            for(int n=0;n<colors.Length;n++){
+                var cell=new Rect((n-3)*6.25-2.5,3,5,8);
+                double fraction=charged-n;
+                if(fraction<1)d.DrawRoundedRectangle(Paint(dark?"#444956":"#CBD1DC"),null,cell,1.2,1.2);
+                if(fraction<=0)continue;
+                if(fraction<1)cell.Width*=fraction;
+                d.DrawRoundedRectangle(Paint(colors[n]),null,cell,1.2,1.2);
+            }
+        }
+        d.Pop();
+    }
+    void DrawAccount(DrawingContext d,int i){
+        bool hot=hover==i,small=Compact(i);
+        var sector=SectorArt(i,hot);
+        d.DrawDrawing(sector.art);
+        double x=sector.avatar.X,y=sector.avatar.Y;
+        if(Lit(i)){
+            double scale=AvatarScale(i,hot)*SectorScale(i);
+            d.PushTransform(new TranslateTransform(x,y));
+            d.PushTransform(new ScaleTransform(scale,scale));
+            d.PushTransform(spin);
+            d.DrawDrawing(Trail(i));
+            d.Pop();d.Pop();d.Pop();
+        }
+        double badgeScale=small?.66:SectorScale(i);
+        if(badgeScale<1)d.PushTransform(new ScaleTransform(badgeScale,badgeScale,x,y));
+        Badge(d,i,x,y,hot);
+        if(badgeScale<1)d.Pop();
+    }
+    void FilterGlyph(DrawingContext d){
+        var p=new Pen(Paint(centerHot?(dark?"#71E5F7":"#2169DF"):Primary),1.8){
+            LineJoin=PenLineJoin.Round,StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
+        d.PushTransform(new TranslateTransform(C,C-21));
+        d.DrawGeometry(null,p,Geometry.Parse("M -13,0 Q 0,-17 13,0 Q 0,17 -13,0 Z"));
+        d.DrawEllipse(null,p,new Point(),3.5,3.5);
+        if(!HideEmpty)d.DrawLine(p,new Point(-10,-10),new Point(10,10));
+        d.Pop();
+    }
+    string Primary=>dark?"#F5F7FD":"#263044";
+    string Muted=>dark?"#B3BED1":"#687187";
+    string Silver=>dark?"#DEDEDE":"#373737";
+    string Accent(int i)=>WeeklyEmpty(i)?Silver:dark?Light[i]:Ink[i];
+    static string Value(Quota.Slot s)=>s?.Left is double left?left.ToString("0")+"%":s?.Display??"—";
+    static string Reset(Quota.Slot s) {
+        if(s?.EstimatedFull==true)return "重置后估算";
+        var t=s?.Reset;
+        if(!t.HasValue || t.Value<=DateTimeOffset.Now)return "";
+        return t.Value.ToString(t.Value.Date==DateTime.Today?"HH:mm 重置":"M/d HH:mm 重置");
+    }
+    public int Index(Point pt) {
+        double x=pt.X-C,y=pt.Y-C,r=Math.Sqrt(x*x+y*y);
+        if(r<66 || r>191 || order.Length==0)return -1;
+        double first=start[order[0]];
+        double angle=first+(Math.Atan2(y,x)*180/Math.PI-first+360)%360;
+        foreach(int i in order){
+            if(angle<start[i]+span[i])return hits[i].FillContains(inverse[i].Transform(pt))?i:-1;
+        }
+        return -1;
+    }
+    internal void CheckHitAreas(){
+        for(int x=0;x<Size;x+=4)for(int y=0;y<Size;y+=4){
+            var pt=new Point(x,y);
+            int expected=-1;
+            double r=(pt-new Point(C,C)).Length;
+            if(r>=66 && r<=191)
+                for(int i=0;i<Angles.Length;i++)
+                    if(hits[i].FillContains(inverse[i].Transform(pt))){expected=i;break;}
+            if(Index(pt)!=expected)throw new Exception("hit mismatch "+pt);
+        }
+    }
+    internal void CheckCompactLayouts(){
+        int all=(1<<Profiles.Count)-1;
+        const long now=1700000000;
+        if(!Center(new Point(C,C)) || !Center(new Point(C+60,C)) || Center(new Point(C+64,C)))
+            throw new Exception("filter target");
+        for(int mask=0;mask<=all;mask++){
+            for(int i=0;i<Profiles.Count;i++){
+                bool empty=(mask & (1<<i))!=0;
+                quotas[i]=new Quota{
+                    shortTerm=new Quota.Slot{window_minutes=300,used_percent=empty && i%2==0?100:50,resets_at=now+1},
+                    week=new Quota.Slot{window_minutes=10080,used_percent=empty && i%2==1?100:50,resets_at=now+1}
+                };
+            }
+            Reflow(now);
+            if(mask!=compactMask || Math.Abs(span.Sum()-360)>.0001)throw new Exception("sector allocation");
+            if(mask>0 && mask<all){
+                var bank=order.Where(Compact).ToArray();
+                if(!order.Skip(Profiles.Count-bank.Length).SequenceEqual(bank.OrderByDescending(i=>i)) ||
+                   Math.Abs(start[bank[0]]+bank.Sum(i=>span[i])/2-90)>.0001 ||
+                   span[bank[0]]>=span[order[0]])throw new Exception("compact bank");
+            }
+            foreach(int i in order){
+                if(ExitOnRightClick(i,false)!=((mask & (1<<i))!=0) || ExitOnRightClick(i,true))
+                    throw new Exception("right click routing");
+                double middle=start[i]+span[i]/2;
+                var layout=AccountLayout(i);
+                if(Index(layout.label)!=i || Index(layout.avatar)!=i ||
+                   Index(P(182,middle))!=i || Index(P(130,start[i]))!=-1)
+                    throw new Exception("compact hit "+mask+" / "+i);
+                if(Compact(i)){
+                    foreach(double dx in new[]{-21.0,21.0})
+                    foreach(double dy in new[]{-9.0,11.0})
+                        if(Index(new Point(layout.battery.X+dx,layout.battery.Y+dy))!=i)
+                            throw new Exception("battery outside sector "+mask+" / "+i+" / "+middle);
+                }
+            }
+            var original=order;
+            Filter(true);
+            if(!order.SequenceEqual(BySlot.Where(i=>!Compact(i))) ||
+               Math.Abs(span.Sum()-(mask==all?0:360))>.0001)throw new Exception("filtered order");
+            openMask=0x155;
+            for(int i=0;i<Profiles.Count;i++){
+                if((hits[i]==null)!=Compact(i) || Lit(i)!=(!Compact(i) && (openMask & (1<<i))!=0))
+                    throw new Exception("hidden sector or glow");
+            }
+            for(int deg=0;deg<360;deg++){
+                int index=Index(P(130,deg));
+                if(index>=0 && Compact(index))throw new Exception("hidden hit");
+            }
+            foreach(int i in order){
+                double middle=start[i]+span[i]/2;
+                if(Index(P(118,middle))!=i || Index(P(182,middle))!=i)throw new Exception("filtered hit");
+            }
+            Filter(false);
+            if(!order.SequenceEqual(original))throw new Exception("unhide order");
+            Filter(true);
+            Reflow(now+1);
+            if(compactMask!=0 || !order.SequenceEqual(BySlot))throw new Exception("reset layout");
+            Filter(false);
+        }
+        quotas=new Quota[Profiles.Count];
+        quotas[1]=new Quota{shortTerm=new Quota.Slot{window_minutes=300,used_percent=100,resets_at=now},
+            week=new Quota.Slot{window_minutes=10080,used_percent=100,resets_at=now+5}};
+        Reflow(now);
+        if(compactMask!=2)throw new Exception("weekly limit still empty");
+        Reflow(now+5);
+        if(compactMask!=0)throw new Exception("both limits restored");
+        Console.WriteLine($"Passed: {all+1} quota layouts, grouping, filter toggle, hidden hits, glow, right click and reset.");
+    }
+    // Fractures use the sector's radial axis. Keep every shard inside the
+    // original tile so cracks never change hit testing or reach the next tile.
+    static readonly Geometry split=Geometry.Parse(
+        "M 56 -29 L 81 -11 88 -13 101 -3 98 4 118 16 124 14 144 31 163 21 175 25 "+
+        "M 101 -3 L 119 -12 125 -10 151 -45 M 144 31 L 137 39 "+
+        "M 118 16 L 138 3 134 -2 157 -13 161 -21 180 -28 M 98 4 L 83 14 82 25");
+    static readonly Geometry splinters=Geometry.Parse(
+        "M 119 -12 L 113 -20 114 -34 M 138 3 L 150 7 166 3 180 9 "+
+        "M 157 -13 L 161 -8 178 -2 M 163 21 L 154 12 150 7 M 88 -13 L 95 -25 "+
+        "M 124 14 L 128 26 123 37 M 83 14 L 69 10 58 13");
+    static readonly Geometry glints=Geometry.Parse(
+        "M 101 -3 L 119 -12 125 -10 Z M 118 16 L 138 3 134 -2 Z M 144 31 L 163 21 154 12 Z "+
+        "M 134 -2 L 157 -13 161 -21 Z M 81 -11 L 88 -13 95 -25 Z M 98 4 L 83 14 82 25 Z");
+    void Fractures(DrawingContext d,Geometry tile,double width,int i){
+        d.PushClip(tile);
+        d.PushTransform(new TranslateTransform(C,C));
+        d.PushTransform(new RotateTransform(width/2));
+        d.PushTransform(new ScaleTransform(1,(i%2==0?1:-1)*Math.Tan(width*Math.PI/360)/Math.Tan(Math.PI/12)));
+        d.PushTransform(new TranslateTransform((i%3-1)*5,0));
+        d.DrawGeometry(Paint("#FFFFFF",dark?.09:.42),null,glints);
+        d.PushTransform(new TranslateTransform(0,1.15));
+        d.DrawGeometry(null,new Pen(Paint("#FFFFFF",dark?.32:.94),1),split);
+        d.DrawGeometry(null,new Pen(Paint("#FFFFFF",dark?.23:.76),.7),splinters);
+        d.Pop();
+        d.DrawGeometry(null,new Pen(Paint("#080808",dark?.94:.5),1.8){LineJoin=PenLineJoin.Bevel},split);
+        d.DrawGeometry(null,new Pen(Paint("#090909",dark?.71:.39),.85),splinters);
+        d.Pop();d.Pop();d.Pop();d.Pop();d.Pop();
+    }
+    Sector SectorArt(int i,bool hot){
+        int key=i+(hot?Profiles.Count:0);
+        var old=sectors[key];
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var five=quotas[i]?.shortTerm;
+        bool gray=WeeklyEmpty(i);
+        double? left=gray?null:five?.LeftAt(now),week=gray?0:quotas[i]?.week?.LeftAt(now);
+        int? minutes=gray?null:five?.RecoveryMinutes(now);
+        if(old!=null && old.dark==dark && old.active==(active==i) && old.left==left && old.week==week && old.minutes==minutes)return old;
+        var art=new DrawingGroup();
+        Point avatar;
+        using(var d=art.Open()){
+            var a=start[i];
+            double width=span[i];
+            bool small=Compact(i);
+            var tile=Tile(172,width);
+            if(small && !hot && !gray)d.PushOpacity(.56);
+            d.PushTransform(new RotateTransform(a,C,C));
+            var neutral=gray?(dark?Fade("#414141","#232323",45):Fade("#E6E6E6","#BBBBBB",45)):
+                dark?Fade("#2B2E39","#232632"):Fade("#F3F5F8","#E9EDF3");
+            d.DrawGeometry(neutral,null,tile);
+            if(gray){
+                var labelPoint=AccountLayout(i).label;
+                var local=new RotateTransform(-a,C,C).Transform(labelPoint);
+                var mask=new RadialGradientBrush{
+                    MappingMode=BrushMappingMode.Absolute,Center=local,GradientOrigin=local,RadiusX=34,RadiusY=32
+                };
+                mask.GradientStops.Add(new GradientStop(Color.FromArgb(18,0,0,0),.53));
+                mask.GradientStops.Add(new GradientStop(Colors.Black,1));
+                d.PushOpacityMask(mask);
+                Fractures(d,tile,width,i);
+                d.Pop();
+            }
+            if(left>0) {
+                var fill=dark?Fade(FillDark[i],Mid[i],45):Fade(FillTop[i],FillEnd[i],45);
+                d.DrawGeometry(fill,null,Fill(left.Value,width));
+            }
+            if(hot)d.DrawGeometry(null,new Pen(Paint(gray?Silver:dark?Light[i]:Mid[i],.9),2),tile);
+            d.Pop();
+            double r=182;
+            double gap=small?3:5;
+            Arc(d,r,a+gap,width-2*gap,Accent(i),small?4:6,gray?.22:dark?.17:.12);
+            Arc(d,r,a+gap,(width-2*gap)*(week??0)/100,dark?Light[i]:Mid[i],small?4:6,1);
+            if(small && !hot && !gray)d.Pop();
+            double scale=SectorScale(i);
+            var layout=AccountLayout(i);
+            avatar=layout.avatar;
+            double x=avatar.X,avatarY=avatar.Y;
+            if(scale<1)d.PushTransform(new ScaleTransform(scale,scale,x,avatarY));
+            if(small && !hot && i!=active)d.PushOpacity(gray?.81:.68);
+            Mark(d,i,x,avatarY,hot);
+            if(small && !hot && i!=active)d.Pop();
+            if(scale<1)d.Pop();
+            var label=layout.label;
+            Text(d,Profiles.Names[i],label.X,label.Y,Math.Max(11.5,15*scale),gray?Silver:small && !hot?Muted:Primary,true);
+            if(i==active)d.DrawRoundedRectangle(Paint(Accent(i)),null,new Rect(label.X-9,label.Y+13*scale,18,small?2:3),1.5,1.5);
+            if(small)Recovery(d,layout.battery,minutes,gray);
+        }
+        art.Freeze();
+        return sectors[key]=new Sector{art=art,dark=dark,active=active==i,avatar=avatar,left=left,week=week,minutes=minutes};
+    }
+    internal void Warm(){
+        foreach(int i in order)SectorArt(i,false);
+    }
+    protected override void OnRender(DrawingContext d) {
+        var center=new Point(C,C);
+        for(int n=13;n>0;n--)d.DrawEllipse(Paint("#071125",.024),null,new Point(C,C+4),190+n,190+n);
+        d.DrawEllipse(Paint(dark?"#14161D":"#FAFBFE"),new Pen(Paint(dark?"#454751":"#FFFFFF"),1),center,194,194);
+        foreach(int i in order)DrawAccount(d,i);
+        if(order.Length==0 && relayAction==null){
+            Text(d,"所有账号额度已用尽",C,C-106,15,Primary,true);
+            Text(d,"额度恢复后会自动显示",C,C+104,12,Muted);
+        }
+        for(int n=6;n>0;n--)d.DrawEllipse(Paint("#11223B",.022),null,new Point(C,C+2),60+n,60+n);
+        string outline=centerHot?(dark?"#71E5F7":"#4786FE"):hover>=0?(WeeklyEmpty(hover)?Silver:Mid[hover]):(dark?"#414553":"#E9ECF2");
+        d.DrawEllipse(Paint(dark?"#292D37":"#FFFFFF"),new Pen(Paint(outline,centerHot?.8:.5),centerHot?1.6:1),center,61,61);
+        if(relayAction!=null && hover<0){
+            var color=active<0?Muted:Accent(active);
+            var pen=new Pen(Paint(color),2){LineJoin=PenLineJoin.Round,StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
+            d.PushTransform(new TranslateTransform(C,C-24));
+            d.DrawGeometry(null,pen,Geometry.Parse("M -10,-4 H10 L5,-9 M10,4 H-10 L-5,9"));
+            d.Pop();
+            Text(d,relayAction,C,C+4,15,Primary,true);
+            if(active>=0)Text(d,Profiles.Names[active],C,C+26,12,color,true);
+        }else if(hover<0) {
+            FilterGlyph(d);
+            Text(d,HideEmpty?"显示全部":"隐藏空额度",C,C+5,14,Primary,true);
+            int empty=BySlot.Count(Compact);
+            Text(d,(HideEmpty?"已隐藏 ":"已用尽 ")+empty+" 个",C,C+26,11,Muted);
+        }else if(quotas[hover]==null){
+            Text(d,Profiles.Names[hover],C,C-11,15,Accent(hover),true);
+            Text(d,"暂无额度记录",C,C+12,12,Muted);
+        }else{
+            var q=quotas[hover];
+            bool weekly=WeeklyEmpty(hover);
+            if(weekly)Text(d,Profiles.Names[hover],C,C-33,13,Silver,true);
+            for(int j=weekly?1:0;j<2;j++) {
+                var s=j==0?q?.shortTerm:q?.week;
+                double y=C+(weekly?-10:j==0?-33:17);
+                Text(d,j==0?"5 小时":"周额度",C-37,y,11.5,Muted,false,-1);
+                Text(d,Value(s),C+37,y,s?.Left!=null?15:11,Accent(hover),true,1);
+                Text(d,Reset(s),C,y+15,10.5,Muted);
+            }
+            string stamp=q.stamp.ToString(q.stamp.Date==DateTime.Today?"HH:mm":"M/d HH:mm");
+            string hint=relayAction==null?stamp+" 记录":Profiles.Names[hover]+(hover==active?" · 已选":"");
+            if(Compact(hover)){
+                if((openMask & (1<<hover))==0)hint="未运行 · 左键打开";
+                else if(running[hover]>0)hint="任务中 · 暂不退出";
+                else hint=stamp+" · 右键退出";
+            }
+            Text(d,hint,C,C+(weekly?29:0),10.5,Muted);
+        }
+    }
+    public void Save(string path) {
+        Reflow(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        InvalidateVisual();
+        Measure(new Size(Size,Size));Arrange(new Rect(0,0,Size,Size));UpdateLayout();
+        var bmp=new RenderTargetBitmap(Size*2,Size*2,192,192,PixelFormats.Pbgra32);
+        bmp.Render(this);
+        var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(bmp));
+        using(var f=File.Create(path))enc.Save(f);
+    }
+}
