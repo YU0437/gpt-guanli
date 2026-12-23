@@ -10,19 +10,27 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
+enum LimitFailure { None, Five, Week, Unclear }
 sealed class Quota {
     public DateTimeOffset stamp;
     public Slot shortTerm, week;
+    internal LimitFailure failure;
+    internal LimitFailure FailedAt(long now){
+        if(failure==LimitFailure.Five && shortTerm?.LeftAt(now)==0)return failure;
+        if(failure==LimitFailure.Week && week?.LeftAt(now)==0)return failure;
+        if(failure==LimitFailure.Unclear && Exhausted(now))return failure;
+        return LimitFailure.None;
+    }
     internal bool Exhausted(long now)=>shortTerm?.LeftAt(now)==0 || week?.LeftAt(now)==0;
     public class Slot {
         internal const int FiveHours=300;
         public double used_percent {get;set;} = double.NaN;
         public int window_minutes {get;set;}
         public long? resets_at {get;set;}
-        bool limitReached;
+        internal bool LimitReached {get;private set;}
         internal Slot AsExhausted(){
             var copy=(Slot)MemberwiseClone();
-            copy.limitReached=true;
+            copy.LimitReached=true;
             return copy;
         }
         public DateTimeOffset? Reset => resets_at > 0 && resets_at < 253402300800 ? DateTimeOffset.FromUnixTimeSeconds(resets_at.Value).ToLocalTime() : (DateTimeOffset?)null;
@@ -47,7 +55,7 @@ sealed class Quota {
         }
         internal double? LeftAt(long now){
             if(Expired(now))return CanRefill?100:(double?)null;
-            if(limitReached)return 0;
+            if(LimitReached)return 0;
             return used_percent>=0 && used_percent<=100?100-used_percent:(double?)null;
         }
         public double? Left=>LeftAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
@@ -72,20 +80,59 @@ sealed class Quota {
         public string type {get;set;}
         public Payload payload {get;set;}
     }
-    static Quota Parse(string line,ref DateTimeOffset? blocked) {
-        if (!line.Contains("\"rate_limits\"") && !line.Contains("\"usage_limit_exceeded\"")) return null;
+    // Reverse scans end at the newest Codex usage sample. The same boundary
+    // must survive an incremental read that contains no new usage sample.
+    struct Outcome {
+        internal DateTimeOffset? blocked;
+        internal bool ended,previousTurn;
+        internal void Visit(Payload p,DateTimeOffset time){
+            if(p.type=="task_started" || (ended && p.type=="task_complete"))previousTurn=true;
+            if(previousTurn || ended)return;
+            ended=p.type=="task_complete";
+            var error=ended?p.error:p.type=="error"?p:null;
+            if(error?.codex_error_info=="usage_limit_exceeded")blocked=time;
+            else if(ended)blocked=null;
+        }
+        internal Quota Finish(Quota q,bool priorBoundary){
+            if(q==null)return null;
+            if(previousTurn || priorBoundary)return ended || previousTurn ? q.WithFailure(LimitFailure.None) : q;
+            q=ApplyLimit(q,blocked);
+            if(!ended)return q;
+            if(!blocked.HasValue || blocked.Value<q.stamp)return q.WithFailure(LimitFailure.None);
+            var failed=blocked.Value;
+            long time=failed.ToUnixTimeSeconds();
+            bool Empty(Slot s)=>s?.LeftAt(time)==0 && s.Reset>failed;
+            bool five=Empty(q.shortTerm),week=Empty(q.week);
+            return q.WithFailure(five && week?LimitFailure.Unclear:
+                five?LimitFailure.Five:week?LimitFailure.Week:LimitFailure.None);
+        }
+    }
+    // Keep one immutable alternate for a matching failure in another file.
+    // Refresh compares references and should not redraw an unchanged sector.
+    Quota alternate;
+    Quota WithFailure(LimitFailure cause){
+        if(failure==cause)return this;
+        if(alternate?.failure==cause)return alternate;
+        return alternate=new Quota{stamp=stamp,shortTerm=shortTerm,week=week,failure=cause};
+    }
+    Quota WithRelatedFailure(Quota other){
+        if(failure!=LimitFailure.None || other==null)return this;
+        long time=stamp.ToUnixTimeSeconds();
+        bool SameWindow(Slot a,Slot b)=>a?.LeftAt(time)==0 && b?.LeftAt(time)==0 &&
+            a.resets_at>time && b.resets_at>time && Math.Abs(a.resets_at.Value-b.resets_at.Value)<=120;
+        bool five=other.failure!=LimitFailure.Week && SameWindow(shortTerm,other.shortTerm);
+        bool weekly=other.failure!=LimitFailure.Five && SameWindow(week,other.week);
+        return five || weekly?WithFailure(other.failure):this;
+    }
+    static Quota Parse(string line,ref Outcome outcome) {
         try {
             var e = new JavaScriptSerializer().Deserialize<Entry>(line);
             var p=e?.payload;
             DateTimeOffset t;
             if(e?.type!="event_msg" || p==null || !DateTimeOffset.TryParse(e.timestamp,out t))return null;
-            if((p.type=="task_complete" && p.error?.codex_error_info=="usage_limit_exceeded") ||
-               (p.type=="error" && p.codex_error_info=="usage_limit_exceeded")){
-                blocked=t.ToLocalTime();
-                return null;
-            }
+            if(p.type!="token_count"){outcome.Visit(p,t.ToLocalTime());return null;}
             var l=p.rate_limits;
-            if(p.type!="token_count" || l?.limit_id!="codex")return null;
+            if(l?.limit_id!="codex")return null;
             var q=new Quota { stamp=t.ToLocalTime(), shortTerm=l.Get(300), week=l.Get(10080) };
             return q.week==null && q.shortTerm==null ? null : q;
         } catch (Exception) { return null; }
@@ -110,6 +157,7 @@ sealed class Quota {
         internal long length,modified,created,boundary;
         internal DateTime checkedAt;
         internal Quota quota;
+        internal bool previousTurn;
     }
     static readonly Dictionary<string,Sample> samples=new Dictionary<string,Sample>(StringComparer.OrdinalIgnoreCase);
     static Quota LatestInFile(string path,byte[] chunk){
@@ -123,19 +171,23 @@ sealed class Quota {
             long created=File.GetCreationTimeUtc(path).Ticks;
             // Re-read the unfinished last line on append. A truncated, replaced
             // or periodically rechecked file always gets a full reverse scan.
-            bool append=recent && size>old.length && created==old.created && old.boundary>0;
+            // If an error rounded 1% down to zero, the final outcome must
+            // be evaluated against the original percentage on the next write.
+            bool append=recent && size>old.length && created==old.created && old.boundary==old.length &&
+                old.quota?.shortTerm?.LimitReached!=true && old.quota?.week?.LimitReached!=true;
             long floor=append?old.boundary:0;
-            long boundary;
-            var result=Tail(f,size,chunk,floor,append?old.quota:null,out boundary);
+            var sample=new Sample{length=size,modified=modified,created=created,boundary=floor,
+                checkedAt=append?old.checkedAt:now,previousTurn=append && old.previousTurn};
+            sample.quota=Tail(f,size,chunk,sample,append?old.quota:null);
             if(samples.Count>=4096)samples.Clear();
-            samples[path]=new Sample{length=size,modified=modified,created=created,boundary=boundary,
-                checkedAt=append?old.checkedAt:now,quota=result};
-            return result;
+            samples[path]=sample;
+            return sample.quota;
         }
     }
     // Traverse complete lines backwards. Huge non-event lines are skipped
     // without materializing them. Only decode candidate event metadata.
     static readonly byte[] token=Encoding.ASCII.GetBytes("\"token_count\"");
+    static readonly byte[] started=Encoding.ASCII.GetBytes("\"task_started\"");
     static readonly byte[] complete=Encoding.ASCII.GetBytes("\"task_complete\"");
     static readonly byte[] error=Encoding.ASCII.GetBytes("\"error\"");
     static bool Candidate(byte[] chunk,int start,int len,byte[] carry,byte[] marker){
@@ -147,11 +199,11 @@ sealed class Quota {
         }
         return false;
     }
-    static Quota Tail(FileStream f,long end,byte[] chunk,long floor,Quota previous,out long boundary) {
-        DateTimeOffset? blocked=null;
+    static Quota Tail(FileStream f,long end,byte[] chunk,Sample sample,Quota previous) {
+        var outcome=new Outcome();
         byte[] carry=null;
         bool tooLong=false;
-        boundary=floor;
+        long floor=sample.boundary;
         while(end>floor) {
             int n=(int)Math.Min(chunk.Length,end-floor);
             end-=n;
@@ -165,7 +217,7 @@ sealed class Quota {
             int last=n;
             while(last>0){
                 int sep=Array.LastIndexOf(chunk,(byte)10,last-1,last);
-                if(boundary==floor && sep>=0)boundary=end+sep+1;
+                if(sample.boundary==floor && sep>=0)sample.boundary=end+sep+1;
                 int start=sep+1;
                 int len=last-start;
                 int total=len+(carry?.Length??0);
@@ -182,23 +234,28 @@ sealed class Quota {
                 if(!tooLong && total>0 && total<=32768 &&
                    (len==0?carry[0]:chunk[start])==(byte)'{' &&
                    (Candidate(chunk,start,len,carry,token) || Candidate(chunk,start,len,carry,complete) ||
-                    Candidate(chunk,start,len,carry,error))){
+                    Candidate(chunk,start,len,carry,error) || Candidate(chunk,start,len,carry,started))){
                     string line=Encoding.UTF8.GetString(chunk,start,len);
                     if(carry!=null)line+=Encoding.UTF8.GetString(carry);
-                    var q=Parse(line,ref blocked);
-                    if(q!=null)return ApplyLimit(q,blocked);
+                    var q=Parse(line,ref outcome);
+                    if(q!=null){
+                        sample.previousTurn=outcome.previousTurn || outcome.ended;
+                        return outcome.Finish(q,false);
+                    }
                 }
                 carry=null;tooLong=false;last=sep;
             }
         }
-        return ApplyLimit(previous,blocked);
+        var result=outcome.Finish(previous,sample.previousTurn);
+        sample.previousTurn|=outcome.previousTurn || outcome.ended;
+        return result;
     }
     public static Quota Read(string home)=>Read(home,false);
     internal static Quota Read(string home,bool strict){
         lock(samples)return ReadCore(home,strict);
     }
     static Quota ReadCore(string home,bool strict) {
-        Quota best=null;
+        Quota best=null,lastFailure=null;
         byte[] chunk=new byte[32768];
         foreach(var folder in new[]{"sessions","archived_sessions"}){
             string path=Path.Combine(home,folder);
@@ -207,12 +264,14 @@ sealed class Quota {
                 foreach(string file in Directory.EnumerateFiles(path,"rollout-*.jsonl",SearchOption.AllDirectories)){
                     try{
                         var q=LatestInFile(file,chunk);
-                        if(q!=null && (best==null || q.stamp>best.stamp))best=q;
+                        if(q==null)continue;
+                        if(best==null || q.stamp>best.stamp)best=q;
+                        if(q.failure!=LimitFailure.None && (lastFailure==null || q.stamp>lastFailure.stamp))lastFailure=q;
                     }catch(IOException) when(!strict){}catch(UnauthorizedAccessException) when(!strict){}
                 }
             }catch(IOException) when(!strict){}catch(UnauthorizedAccessException) when(!strict){}
         }
-        return best;
+        return best?.WithRelatedFailure(lastFailure);
     }
 }
 // Published maps are immutable. A PID alone is not a stable window identity.
@@ -340,23 +399,18 @@ static partial class Profiles {
         int cloaked;
         return DwmGetWindowAttribute(h,14,out cloaked,sizeof(int))!=0 || cloaked==0;
     }
-    // The wheel (or the notification area) can have focus while a GPT window
-    // remains on screen. Use the captured foreground first, then front-to-back order.
-    internal static int DisplayedIndex(IntPtr foreground,IntPtr[] windows,Func<IntPtr,bool> visible,Func<IntPtr[]> order){
-        int direct=Array.IndexOf(windows,foreground);
-        if(foreground!=IntPtr.Zero && direct>=0 && visible(foreground))return direct;
-        foreach(var h in order()){
-            if(h==IntPtr.Zero)continue;
-            int i=Array.IndexOf(windows,h);
-            if(i>=0 && visible(h))return i;
-        }
-        return -1;
+    // A visible window behind another application is still in the background.
+    internal static int DisplayedIndex(IntPtr front,int pid,ProfileMap map,Func<int,bool> live,Func<IntPtr,bool> main){
+        return front!=IntPtr.Zero && map.TryGetValue(pid,out int index) && live(pid) && main(front)?index:-1;
     }
     public static int DisplayedIndex(IntPtr foreground,ProfileMap map){
-        int front=-1;
-        var windows=Windows(map,(h,i)=>{if(front<0 && Displayed(h))front=i;});
-        int direct=Array.IndexOf(windows,foreground);
-        return direct>=0 && Displayed(foreground)?direct:front;
+        if(foreground==IntPtr.Zero)return -1;
+        Native.GetWindowThreadProcessId(foreground,out int pid);
+        return DisplayedIndex(foreground,pid,map,map.Live,h=>Displayed(h) && MainWindow(h,new StringBuilder(80)));
+    }
+    static bool MainWindow(IntPtr h,StringBuilder name){
+        return Native.GetWindow(h,4)==IntPtr.Zero && Native.GetClassName(h,name,80)!=0 &&
+            name.ToString()=="Chrome_WidgetWin_1" && Native.GetWindowTextLength(h)>0 && (Native.GetWindowLong(h,-20)&128)==0;
     }
     public static IntPtr[] Windows(ProfileMap map,Action<IntPtr,int> visit=null) {
         var result=new IntPtr[Count];
@@ -365,9 +419,7 @@ static partial class Profiles {
         Native.EnumWindows((h,l)=>{
             int id,index;
             Native.GetWindowThreadProcessId(h,out id);
-            if(!map.TryGetValue(id,out index) || Native.GetWindow(h,4)!=IntPtr.Zero)return true;
-            if(Native.GetClassName(h,name,80)==0 || name.ToString()!="Chrome_WidgetWin_1" ||
-               Native.GetWindowTextLength(h)==0 || (Native.GetWindowLong(h,-20)&128)!=0 || !map.Live(id))return true;
+            if(!map.TryGetValue(id,out index) || !MainWindow(h,name) || !map.Live(id))return true;
             visit?.Invoke(h,index);
             var previous=result[index];
             if(previous==IntPtr.Zero || (!Displayed(previous) && (Displayed(h) ||
@@ -388,6 +440,7 @@ static class Native {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h,int cmd);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h,int id,int mod,int key);

@@ -29,7 +29,7 @@ try {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('GPTWheel-' + [guid]::NewGuid().ToString('N'))
     $bundle = Join-Path $work 'GPTWheel'
     [void][IO.Directory]::CreateDirectory($bundle)
-    & dotnet $compiler @flags @refs /target:exe "/out:$work\Check.exe" @sources
+    & dotnet $compiler @flags @refs /target:exe "/out:$work\Check.exe" @sources 'tests\ExitChecks.cs'
     if ($LASTEXITCODE) { throw 'Check build failed' }
     & "$work\Check.exe" --check
     if ($LASTEXITCODE) { throw 'Regression checks failed' }

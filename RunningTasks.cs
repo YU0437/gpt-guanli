@@ -71,20 +71,22 @@ static partial class RunningTasks {
     }
     internal sealed class Receipt {
         internal string id,stream,first,last;
-        bool latest=true,inRange;
+        bool needLatest=true,inRange;
         internal bool Visit(string turn,string state,long started,bool ended,long since,Status result,int i){
-            if(latest){
-                latest=false;
+            // A queued follow-up may precede the running turn in reverse order.
+            if(needLatest){
+                needLatest=state=="queued";
                 if(!ended && state=="inProgress" && started>=since)result.Running[i]++;
-                if(!ended && (state=="inProgress" || state=="queued"))result.Busy[i]=true;
+                if(!ended && (state=="inProgress" || needLatest))result.Busy[i]=true;
             }
-            if(string.IsNullOrEmpty(first))return false;
+            if(string.IsNullOrEmpty(first))return needLatest;
             if(turn==last || turn==first)inRange=true;
             if(inRange && ended){
                 if(state=="completed")result.Unread[i]=true;
                 if(state=="failed")result.Failed[i]=true;
             }
-            return turn!=first && !(result.Unread[i] && result.Failed[i]);
+            if(turn==first || (result.Unread[i] && result.Failed[i]))first=null;
+            return needLatest || first!=null;
         }
     }
     static bool Scan(IntPtr row,string key,Receipt receipt,long since,Status result,int i){
@@ -118,21 +120,28 @@ static partial class RunningTasks {
             }
         });
     }
-    // A manual exit also needs to protect work outside the sidebar, including
-    // newly created streams and subagents. Never use the badge retention cache.
-    internal static bool IdleForExit(int i,long since){
+    // Busy also covers queued work and missing projections. Manual exit only
+    // blocks live turns. Query all streams, including work outside the sidebar.
+    internal static bool IdleForExit(string home,long since){
         if(since==long.MaxValue)return false;
-        var status=new Status();
-        string home=Profiles.Homes[i];
-        ReadProfile(home,since,status,i);
-        if(status.Busy[i] || status.Running[i]!=0)return false;
+        string history=Path.Combine(home,"thread_history_1.sqlite");
         bool idle=false;
-        Read(Path.Combine(home,"thread_history_1.sqlite"),
+        if(!File.Exists(history)){
+            // A new profile has no history until its first session. Recheck
+            // for concurrent creation and refuse to guess if threads exist.
+            Read(Path.Combine(home,"state_5.sqlite"),"SELECT 1 FROM threads LIMIT 1",row=>idle=!Row(row));
+            if(!File.Exists(history)){
+                if(!idle)throw new IOException("无法核实任务状态，请稍后再试。");
+                return true;
+            }
+        }
+        // A queued follow-up must not supersede the running turn.
+        Read(history,
             @"SELECT 1 FROM thread_turns t WHERE t.completed_at IS NULL
-              AND t.status IN ('inProgress','queued')
-              AND (t.status='queued' OR t.started_at IS NULL OR t.started_at >= "+since.ToString(System.Globalization.CultureInfo.InvariantCulture)+@")
+              AND t.status='inProgress'
+              AND (t.started_at IS NULL OR t.started_at >= "+since.ToString(System.Globalization.CultureInfo.InvariantCulture)+@")
               AND NOT EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id
-                              AND n.rollout_ordinal>t.rollout_ordinal) LIMIT 1",
+                              AND n.rollout_ordinal>t.rollout_ordinal AND n.status<>'queued') LIMIT 1",
             row=>idle=!Row(row));
         return idle;
     }

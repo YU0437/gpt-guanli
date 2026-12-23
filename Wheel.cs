@@ -179,6 +179,7 @@ class Wheel : Window {
                 Native.GetForegroundWindow()!=foregroundBeforeOpen)))Dismiss();
         };
         badgeTimer.Tick+=(s,e)=>{
+            UpdateForeground();
             RefreshCounts();
             if(++refreshTick%2==0)RefreshQuotas();
             if(refreshTick%2==0)Discover();
@@ -323,6 +324,14 @@ class Wheel : Window {
         int mask=0;
         foreach(int index in fresh.Values)mask|=1<<index;
         face.openMask=mask;
+        if(IsVisible)UpdateForeground();
+    }
+    void UpdateForeground(){
+        var front=Native.GetForegroundWindow();
+        int index=Profiles.DisplayedIndex(front==handle?foregroundBeforeOpen:front,map);
+        if(index==face.active)return;
+        face.active=index;
+        face.InvalidateVisual();
     }
     async void Discover(){
         if(discovering)return;
@@ -333,11 +342,7 @@ class Wheel : Window {
             bool changed=map.Count!=fresh.Count || map.Any(p=>!fresh.TryGetValue(p.Key,out int idx) || idx!=p.Value || !map.Live(p.Key));
             if(changed)SetMap(fresh);
             if(!IsVisible && lastStatus==null)RefreshCounts(true);
-            if(IsVisible){
-                int index=Profiles.DisplayedIndex(foregroundBeforeOpen,map);
-                if(index!=face.active){face.active=index;face.InvalidateVisual();}
-                if(changed)RefreshCounts();
-            }
+            if(IsVisible && changed)RefreshCounts();
         }catch(Exception ex){
             if(IsVisible)WindowHealth.Record(-1,"discovery-"+ex.GetType().Name,0);
         }finally{discovering=false;}
@@ -419,7 +424,7 @@ class Wheel : Window {
         int live=0;
         foreach(var p in map)if(map.Live(p.Key))live|=1<<p.Value;
         face.openMask=live;
-        face.active=Profiles.DisplayedIndex(foregroundBeforeOpen,map);
+        UpdateForeground();
         Hover(-1);face.InvalidateVisual();
         var cursor=Forms.Cursor.Position;
         var area=Forms.Screen.FromPoint(cursor).WorkingArea;
@@ -462,7 +467,7 @@ class Wheel : Window {
         if(!closing.Add(i))return;
         var elapsed=System.Diagnostics.Stopwatch.StartNew();
         string outcome="exit-error";
-        try{outcome=await ExitEmpty(i,pressed);}
+        try{outcome=await ExitProfile(i,pressed);}
         catch(Exception ex){
             outcome="exit-error-"+ex.GetType().Name;
             Notice(Profiles.Names[i]+" 无法确认状态或完成退出，请稍后重试。");
@@ -471,7 +476,7 @@ class Wheel : Window {
             WindowHealth.Record(i,outcome,elapsed.ElapsedMilliseconds);
         }
     }
-    async Task<string> ExitEmpty(int i,ProfileMap pressed){
+    async Task<string> ExitProfile(int i,ProfileMap pressed){
         string name=Profiles.Names[i];
         var target=await Profiles.ProcessesAsync(force:true);
         SetMap(target);
@@ -487,18 +492,20 @@ class Wheel : Window {
         Discover();
         return "exit pid="+pid;
     }
-    async void OpenWindow(int i,bool recover=false){
+    internal static bool WantsExit(bool right,bool shift)=>right && !shift;
+    async void OpenWindow(int i,bool right){
         if(opening)return;
         // A previous click may have closed or refocused the original foreground.
         if(stayOpen){
             var foreground=Native.GetForegroundWindow();
             if(foreground!=handle)foregroundBeforeOpen=foreground;
         }
-        if(recover)KeepOpen();
+        if(right)KeepOpen();
         if(closing.Contains(i)){Notice(Profiles.Names[i]+" 正在退出，请稍后重试。");return;}
         opening=true;
-        // Freeze the gesture before waiting for mouse-up or a quota refresh.
-        bool exit=recover && face.ExitOnRightClick(i,Native.GetAsyncKeyState(16)<0);
+        // Freeze the gesture at mouse-down. Quota never changes the action.
+        bool exit=WantsExit(right,Native.GetAsyncKeyState(16)<0);
+        bool recover=right && !exit;
         var pressed=map;
         memory.Touch(i);
         int ticket=++selection;
@@ -509,14 +516,14 @@ class Wheel : Window {
             // Do not transfer the matching button-up to a different application.
             while(InputHealth.ButtonDown() && elapsed.ElapsedMilliseconds<1500)await Task.Delay(12);
             if(InputHealth.ButtonDown()){outcome="button-held";return;}
-            if(recover && !stayOpen){outcome="cancel";return;}
+            if(right && !stayOpen){outcome="cancel";return;}
             if(Mouse.Captured!=null)Mouse.Capture(null);
             if(exit){
                 StartExit(i,pressed);
                 outcome=null;
                 return;
             }
-            // Right-click deliberately cycles focus through the wheel. A normal
+            // Shift + right click cycles focus through the wheel. A normal
             // selection leaves the current editor alone until the target is ready.
             if(recover && keys.PassiveOpen && Native.GetForegroundWindow()==foregroundBeforeOpen){
                 int originalPid,profile;
@@ -756,16 +763,18 @@ class Wheel : Window {
         new RelayWindow(0,false,sample:true).Close();
         Face.CheckArea();
         new Face().Warm();
-        var sample=Enumerable.Range(1,Profiles.Count).Select(k=>new IntPtr(k)).ToArray();
-        var order=sample.Reverse().ToArray();
+        var sample=new ProfileMap();
         for(int i=0;i<Profiles.Count;i++){
-            int expected=i;
-            if(Profiles.DisplayedIndex(sample[i],sample,x=>true,()=>order)!=expected ||
-               Profiles.DisplayedIndex(IntPtr.Zero,sample,x=>x==sample[expected],()=>order)!=expected)
+            int pid=i+101;
+            sample.Add(pid,i);
+            var window=new IntPtr(i+1);
+            if(Profiles.DisplayedIndex(window,pid,sample,p=>p==pid,h=>h==window)!=i ||
+               Profiles.DisplayedIndex(window,pid,sample,p=>true,h=>false)!=-1 ||
+               Profiles.DisplayedIndex(window,pid,sample,p=>false,h=>true)!=-1 ||
+               Profiles.DisplayedIndex(IntPtr.Zero,pid,sample,p=>true,h=>true)!=-1)
                 throw new Exception("active avatar mapping");
         }
-        if(Profiles.DisplayedIndex(IntPtr.Zero,sample,x=>false,()=>order)!=-1 ||
-           Profiles.DisplayedIndex(new IntPtr(99),sample,x=>true,()=>order)!=Profiles.Count-1)throw new Exception("window order");
+        if(Profiles.DisplayedIndex(new IntPtr(99),99,sample,p=>true,h=>true)!=-1)throw new Exception("unrelated foreground");
         var f=new Face();
         var clockwise=new[]{4,1,2,10,15,17,5,7,9,13,14,12,8,6,18,16,11,3,0};
         var centers=Enumerable.Range(0,Profiles.Count).Select(k=>k*2*Math.PI/Profiles.Count)

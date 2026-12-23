@@ -3,14 +3,18 @@ using System.IO;
 using System.Text;
 using Result=WheelKeys.PairState.Result;
 
-static class Regression {
+static partial class Regression {
+    // Only the console check build includes the SQLite fixture writer.
+    static partial void ExitDatabase();
     internal static void Check(){
         Pair();
         Badges();
         MemoryPolicy();
         ExitPolicy();
+        ExitDatabase();
         new Face().CheckHitAreas();
         new Face().CheckCompactLayouts();
+        new Face().CheckStatusArt();
         QuotaUpdates();
         QuotaReset();
         CheckRelay();
@@ -84,7 +88,9 @@ static class Regression {
         }finally{File.Delete(path);Directory.Delete(dir);}
     }
     static void ExitPolicy(){
-        const long reset=1700000000;
+        if(!Wheel.WantsExit(true,false) || Wheel.WantsExit(true,true) ||
+           Wheel.WantsExit(false,true) || Wheel.WantsExit(false,false))
+            throw new Exception("plain right click, Shift recovery or left click");
         for(int i=0;i<Profiles.Count;i++){
             int pid=500+i;
             var map=new ProfileMap{{pid+100,(i+1)%Profiles.Count}};
@@ -93,18 +99,12 @@ static class Regression {
             if(ProfileExit.Target(map,i)!=pid)throw new Exception("exit target");
             map.Add(pid+200,i);
             if(ProfileExit.Target(map,i)!=-1)throw new Exception("ambiguous exit");
-            var q=new Quota{week=new Quota.Slot{window_minutes=10080,used_percent=100,resets_at=reset}};
-            if(!ProfileExit.Allowed(q,reset-1,true,true) || ProfileExit.Allowed(q,reset,true,true) ||
-               ProfileExit.Allowed(q,reset-1,false,true) || ProfileExit.Allowed(q,reset-1,true,false) ||
-               ProfileExit.Allowed(null,reset-1,true,true))throw new Exception("exit guard");
-            q.shortTerm=new Quota.Slot{window_minutes=300,used_percent=100,resets_at=reset+10};
-            if(!ProfileExit.Allowed(q,reset,true,true) || ProfileExit.Allowed(q,reset+10,true,true))
-                throw new Exception("exit after partial reset");
+            if(ProfileExit.Check(map,i,pid)==null)throw new Exception("stale or ambiguous instance");
             var queued=new RunningTasks.Status();
             new RunningTasks.Receipt().Visit("next","queued",110,false,100,queued,i);
-            if(!queued.Busy[i])throw new Exception("queued exit guard");
+            if(!queued.Busy[i] || queued.Running[i]!=0)throw new Exception("queued vs running");
         }
-        Console.WriteLine("Passed: exit scope, ambiguity, busy, queued, unknown and reset guards.");
+        Console.WriteLine("Passed: plain right-click exit regardless of quota, Shift recovery, left click and instance guards.");
     }
     static void QuotaReset(){
         const long reset=1700000000;
@@ -154,6 +154,13 @@ static class Regression {
             var read=new RunningTasks.Receipt{last="recent"};
             var clean=new RunningTasks.Status();
             if(read.Visit("recent","completed",120,true,100,clean,i) || clean.Unread[i])throw new Exception("read receipt");
+            var queued=new RunningTasks.Receipt{first="later",last="later"};
+            var pending=new RunningTasks.Status();
+            if(!queued.Visit("later","queued",140,false,100,pending,i) ||
+               !queued.Visit("next","queued",130,false,100,pending,i) ||
+               queued.Visit("now","inProgress",120,false,100,pending,i) ||
+               pending.Running[i]!=1 || !pending.Busy[i] || pending.Unread[i])
+                throw new Exception("running task behind queued follow-ups");
             new RunningTasks.Receipt().Visit("old","inProgress",91,false,100,clean,i);
             new RunningTasks.Receipt{first="x",last="x"}.Visit("x","interrupted",130,true,100,clean,i);
             if(clean.Running[i]!=0 || clean.Failed[i] || clean.Unread[i])throw new Exception("stale turn");
@@ -290,6 +297,9 @@ static class Regression {
         var after=Quota.Read(root);
         if(before.shortTerm.LeftAt(reset-1)!=1 || !after.Exhausted(reset-1) || after.Exhausted(reset) ||
            after.shortTerm.LeftAt(reset)!=100 || after.shortTerm.used_percent!=99)throw new Exception("limit cache or reset");
+        if(before.failure!=LimitFailure.None || after.FailedAt(reset-1)!=LimitFailure.Five ||
+           after.FailedAt(reset)!=LimitFailure.None || Quota.Read(root)!=after)
+            throw new Exception("five-hour failure, expiry or immutable cache");
         File.WriteAllText(file,"",utf);
         File.WriteAllText(other,"",utf);
         if(Quota.Read(root)!=null)throw new Exception("quota after truncation");
@@ -310,6 +320,52 @@ static class Regression {
         Expect(1,53);
         File.AppendAllText(file,Usage(40,99)+Event("04:12:40","{\"type\":\"error\",\"codex_error_info\":\"usage_limit_exceeded\"}"),utf);
         Expect(60,0);
+        void Failure(LimitFailure cause){
+            if(Quota.Read(root,true)?.FailedAt(reset-1)!=cause)throw new Exception("expected limit failure "+cause);
+        }
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Event("04:12:41","{\"type\":\"task_complete\",\"error\":{\"codex_error_info\":\"usage_limit_exceeded\"}}"),utf);
+        Failure(LimitFailure.Week);
+        var weekly=Quota.Read(root);
+        if(weekly.FailedAt(reset)!=LimitFailure.Week || weekly.FailedAt(1797839861)!=LimitFailure.None)
+            throw new Exception("independent weekly failure expiry");
+        string provisional=Event("04:12:40","{\"type\":\"error\",\"codex_error_info\":\"usage_limit_exceeded\"}");
+        File.AppendAllText(file,Usage(40,99)+provisional,utf);
+        Expect(60,0);
+        File.AppendAllText(file,Event("04:12:41","{\"type\":\"task_complete\",\"error\":null}"),utf);
+        Failure(LimitFailure.None);
+        Expect(60,1);
+        string start=Event("04:12:39.800","{\"type\":\"task_started\"}");
+        string success=Event("04:12:39.900","{\"type\":\"task_complete\",\"error\":null}");
+        File.AppendAllText(file,Usage(100,25)+success,utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(45,100)+error.Replace("usage_limit_exceeded","server_error"),utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(100,100)+error,utf);
+        Failure(LimitFailure.Unclear);
+        File.AppendAllText(file,Usage(85,40)+error,utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(40,100)+start,utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,error,utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(100,50)+success+error,utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(99,13)+error.Replace("04:12:39","04:16:39"),utf);
+        Failure(LimitFailure.None);
+        File.AppendAllText(file,Usage(38,100)+error.Replace("04:12:39","04:16:39"),utf);
+        Failure(LimitFailure.Week);
+        File.WriteAllText(other,Usage(45,100,"04:16:40"),utf);
+        Failure(LimitFailure.Week);
+        var combined=Quota.Read(root);
+        if(combined.shortTerm.used_percent!=45 || Quota.Read(root)!=combined)
+            throw new Exception("parallel usage or cached warning");
+        File.AppendAllText(other,Usage(45,100,"04:16:41").Replace("1797839861","1798444661"),utf);
+        Failure(LimitFailure.None);
+        File.Delete(other);
+        File.AppendAllText(file,Usage(38,74,"04:16:40"),utf);
+        Failure(LimitFailure.None);
+        Console.WriteLine("Passed: explicit five-hour and weekly task failures, successful and unrelated results, ambiguous windows, resets, turn boundaries and appends.");
         Console.WriteLine("Passed: limit errors, genuine 1%, partial append, archive, reset, fresh and ambiguous samples.");
     }
 }
