@@ -122,7 +122,7 @@ sealed class MemoryCare : IDisposable {
             foreach(var entry in map.OrderBy(p=>lastActive[p.Value])){
                 int i=entry.Value;
                 if(state.Busy[i] || state.Running[i]!=0){Touch(i);continue;}
-                bool permit()=>!disposed && !selecting() && (manual || Enabled) &&
+                bool permit()=>i<Profiles.EnabledCount && !disposed && !selecting() && (manual || Enabled) &&
                     Allowed(manual,Pressure(),clock.ElapsedMilliseconds-lastActive[i],state.Busy[i],
                         state.Running[i],clock.ElapsedMilliseconds<nextAllowed[i]);
                 if(!permit())continue;

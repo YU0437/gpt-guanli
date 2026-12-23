@@ -73,7 +73,7 @@ sealed class RelayWindow : Window {
         requested=false;dial.active=i;toast.Visibility=Visibility.Collapsed;Controls();
     }
     void SetTargets(Quota[] data){
-        targets=Enumerable.Range(0,Profiles.Count).Where(i=>i!=(source.SelectedItem as Choice)?.index && Relay.Left(data[i])>0)
+        targets=Enumerable.Range(0,Profiles.EnabledCount).Where(i=>i!=(source.SelectedItem as Choice)?.index && Relay.Left(data[i])>0)
             .OrderByDescending(i=>data[i].shortTerm?.Left!=null && data[i].week?.Left!=null)
             .ThenByDescending(i=>Relay.Left(data[i])).ThenByDescending(i=>data[i].shortTerm?.Left).ToArray();
         dial.RelayTargets(data,targets);
@@ -128,7 +128,7 @@ sealed class RelayWindow : Window {
             if(e.DataObject.GetDataPresent(DataFormats.UnicodeText))e.FormatToApply=DataFormats.UnicodeText;
             else e.CancelCommand();
         });
-        source.ItemsSource=Enumerable.Range(0,Profiles.Count).Select(i=>new Choice{index=i}).ToArray();
+        source.ItemsSource=Enumerable.Range(0,Profiles.EnabledCount).Select(i=>new Choice{index=i}).ToArray();
         source.SelectedIndex=Math.Max(0,index);
         Controls();
         if(sample)return;
@@ -202,9 +202,9 @@ sealed class RelayWindow : Window {
         SetText("");folder.Text="";Controls();
         int ticket=++version;
         try{
-            var result=await Task.Run(()=> (accounts:Enumerable.Range(0,Profiles.Count).Select(ReadChoice)
+            var result=await Task.Run(()=> (accounts:Enumerable.Range(0,Profiles.EnabledCount).Select(ReadChoice)
                 .OrderByDescending(a=>a.NeedsRelay).ThenByDescending(a=>a.NeedsRelay?a.items[0].updated:0).ToArray(),
-                data:Profiles.Homes.Select(Quota.Read).ToArray()));
+                data:Profiles.ReadQuotas()));
             if(ticket!=version || closed)return;
             var account=result.accounts.FirstOrDefault(a=>a.index==index) ??
                 result.accounts.FirstOrDefault(a=>a.NeedsRelay) ??
@@ -301,6 +301,7 @@ sealed class RelayMonitor {
                 var names=new List<string>();
                 try{Relay.Cleanup();}catch(IOException){}catch(UnauthorizedAccessException){}
                 foreach(int i in Profiles.Processes().Values.Distinct()){
+                    if(i>=Profiles.EnabledCount)continue;
                     try{
                         var left=Relay.Left(Quota.Read(Profiles.Homes[i]));
                         if(left==null)continue;

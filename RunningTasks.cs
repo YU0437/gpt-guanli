@@ -139,7 +139,9 @@ static partial class RunningTasks {
     internal static Status Snapshot(ProfileMap processes){
         var status=new Status();
         var starts=processes.StartSeconds();
-        for(int i=0;i<Profiles.Count;i++){
+        int count=Profiles.EnabledCount;
+        for(int i=count;i<Profiles.Count;i++)status.Busy[i]=true;
+        for(int i=0;i<count;i++){
             try { ReadProfile(Profiles.Homes[i],starts[i],status,i); }
             catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException){
                 bool unused=starts[i]==long.MaxValue && !Directory.Exists(Profiles.Homes[i]);

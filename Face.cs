@@ -17,28 +17,44 @@ sealed class Face : FrameworkElement {
     static readonly string[] FillTop={"#B0F2DA","#B3DCFF","#E0C8FF","#FFC7DA","#FFDEAD","#BBF5FF","#FFF6B2","#E3F9B9","#FFD5CA","#D8DEFF","#FFCDD4","#FFE8B8","#CFEDF6","#A0F0E6","#FFE2CD","#FFEAC2","#F4E3FF","#FFF6B6","#F6DFD4"};
     static readonly string[] FillEnd={"#63DBB7","#83B9FF","#C0A0FF","#FF91B3","#FFB461","#6BDBEE","#FFDC51","#B2E569","#FF9982","#A0ABFF","#FF8498","#FFC258","#89CDDD","#51D4C3","#FFAB70","#F9BA53","#D7AEFF","#FFE465","#EBA488"};
     static readonly string[] FillDark={"#16594F","#214B85","#513780","#863456","#81471D","#13546B","#695618","#405A21","#873E33","#353D82","#832D40","#73501C","#244B60","#104B50","#78421E","#684416","#593A76","#675513","#673C2F"};
-    internal static ImageSource Portrait(int i,bool gray=false){
-        var art=new DrawingGroup();
-        using(var d=art.Open()){
-            d.DrawEllipse(gray?Fade("#999999","#474747"):Fade(Mid[i],Ink[i],65),null,new Point(26,26),26,26);
-            if(i==0){
-                d.DrawEllipse(Paint("#FFFFFF"),null,new Point(26,18.5),7.1,7.1);
-                d.DrawRoundedRectangle(Paint("#FFFFFF"),null,new Rect(13,28,26,12),6,6);
-            }else Text(d,i.ToString("D2",CultureInfo.InvariantCulture),26,25,23,"#FFFFFF",true);
+    static readonly BitmapSource[] Avatars=new BitmapSource[Profiles.Count];
+    static readonly BitmapSource[] grayAvatars=new BitmapSource[Profiles.Count];
+    internal static BitmapSource Portrait(int i)=>Avatars[i]??(Avatars[i]=Icon(i));
+    internal static BitmapSource Portrait(int i,bool gray)=>gray?
+        grayAvatars[i]??(grayAvatars[i]=Monochrome(Portrait(i))):Portrait(i);
+    static BitmapSource Monochrome(BitmapSource source){
+        // Gray8 drops alpha. Preserve the premultiplied icon edges.
+        int stride=source.PixelWidth*4;
+        var pixels=new byte[source.PixelHeight*stride];
+        if(source.Format!=PixelFormats.Pbgra32)
+            source=new FormatConvertedBitmap(source,PixelFormats.Pbgra32,null,0);
+        source.CopyPixels(pixels,stride,0);
+        for(int p=0;p<pixels.Length;p+=4){
+            byte y=(byte)((29*pixels[p]+150*pixels[p+1]+77*pixels[p+2]+128)>>8);
+            pixels[p]=pixels[p+1]=pixels[p+2]=y;
         }
-        var image=new DrawingImage(art);
-        image.Freeze();
-        return image;
+        var gray=BitmapSource.Create(source.PixelWidth,source.PixelHeight,96,96,PixelFormats.Pbgra32,null,pixels,stride);
+        gray.Freeze();
+        return gray;
     }
-    const double Sweep=360.0/Profiles.Count;
-    const double CompactSweep=Sweep*.98;
+    static BitmapSource Icon(int i){
+        string id=i==0?"Default":i.ToString("D2",CultureInfo.InvariantCulture);
+        using(var stream=typeof(Face).Assembly.GetManifestResourceStream("avatars."+id+".ico")){
+            if(stream==null)throw new InvalidDataException("缺少头像 "+id);
+            var decoder=new IconBitmapDecoder(stream,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnLoad);
+            var image=new WriteableBitmap(decoder.Frames[0]);
+            image.Freeze();
+            return image;
+        }
+    }
+    double Sweep=>360.0/BySlot.Length;
     static readonly int[] Slots={18,1,2,17,0,6,13,7,12,8,3,16,11,9,10,4,15,5,14};
-    static readonly double[] Angles=Slots.Select(slot=>-90+(slot-.5)*Sweep).ToArray();
-    static readonly int[] BySlot=Enumerable.Range(0,Profiles.Count).OrderBy(i=>Slots[i]).ToArray();
+    int[] BySlot;
+    readonly double[] angles=new double[Profiles.Count];
     readonly double[] start=new double[Profiles.Count],span=new double[Profiles.Count];
     readonly Matrix[] inverse=new Matrix[Profiles.Count];
     readonly Geometry[] hits=new Geometry[Profiles.Count];
-    int[] order=BySlot;
+    int[] order;
     int compactMask=-1,weeklyMask,fiveMask;
     int liveMask;
     internal int openMask {
@@ -55,8 +71,18 @@ sealed class Face : FrameworkElement {
     internal static bool Center(Point p)=>(p-new Point(C,C)).LengthSquared<=61*61;
     public Face(){
         RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.HighQuality);
-        ArrangeSectors(0);
+        SetCount(Profiles.EnabledCount);
         IsVisibleChanged+=(s,e)=>SyncMotion();
+    }
+    internal void SetCount(int count){
+        if(count<2 || count>Profiles.Count)throw new ArgumentOutOfRangeException(nameof(count));
+        BySlot=Enumerable.Range(0,count).OrderBy(i=>Slots[i]).ToArray();
+        for(int k=0;k<count;k++)angles[BySlot[k]]=-90+k*Sweep;
+        hover=-1;
+        if(active>=count)active=-1;
+        compactMask=-1;
+        Reflow(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        InvalidateVisual();
     }
     internal void Filter(bool hide){
         if(HideEmpty==hide)return;
@@ -69,7 +95,7 @@ sealed class Face : FrameworkElement {
     internal bool ExitOnRightClick(int i,bool shift)=>!shift && Compact(i);
     internal bool Reflow(long now){
         int five=0,weekly=0;
-        for(int i=0;i<Profiles.Count;i++){
+        foreach(int i in BySlot){
             var q=quotas[i];
             if(q?.shortTerm?.LeftAt(now)==0)five|=1<<i;
             if(q?.week?.LeftAt(now)==0)weekly|=1<<i;
@@ -86,9 +112,9 @@ sealed class Face : FrameworkElement {
     }
     void ArrangeSectors(int mask){
         compactMask=mask;
-        int empty=BySlot.Count(Compact),available=Profiles.Count-empty;
-        // Cap the largest sector at a quarter circle, even with one usable account.
-        double narrow=empty==0?Sweep:Math.Max(CompactSweep,(360.0-90*available)/empty);
+        int empty=BySlot.Count(Compact),available=BySlot.Length-empty;
+        // Small wheels already have quarter-circle or larger sectors.
+        double narrow=empty==0 || BySlot.Length<=4?Sweep:Math.Max(Sweep*.98,(360.0-90*available)/empty);
         double wide=available==0?Sweep:(360-empty*narrow)/available;
         double angle=-90-Sweep/2;
         order=BySlot;
@@ -109,7 +135,7 @@ sealed class Face : FrameworkElement {
                 double score=0;
                 for(int j=0;j<available;j++){
                     int id=usable[(j+k)%available];
-                    double shift=Math.IEEERemainder(angle+(j+.5)*wide-(Angles[id]+Sweep/2),360);
+                    double shift=Math.IEEERemainder(angle+(j+.5)*wide-angles[id],360);
                     score+=shift*shift*(Slots[id]==0?100:1);
                 }
                 if(score<best){best=score;rotation=k;}
@@ -258,7 +284,7 @@ sealed class Face : FrameworkElement {
         g.Freeze();fills[(width,percent)]=g;return g;
     }
     internal static void CheckArea(){
-        foreach(double width in new[]{CompactSweep,Sweep,60,67.5,72,80,90,120,180,360})
+        foreach(double width in new[]{360.0/Profiles.Count*.98,360.0/Profiles.Count,60,67.5,72,80,90,120,180,360})
         foreach(double n in new double[]{0,1,10,25,50,57,75,99,100}){
             var measured=Area(Fill(n,width))*100/Area(Tile(172,width));
             if(Math.Abs(measured-n)>.05)throw new Exception("area "+n+" / "+measured);
@@ -439,13 +465,46 @@ sealed class Face : FrameworkElement {
         }
         return -1;
     }
+    internal void CheckCounts(){
+        for(int i=0;i<Profiles.Count;i++){
+            foreach(bool gray in new[]{false,true}){
+                var image=Portrait(i,gray);
+                if(!image.IsFrozen || image.PixelWidth!=64 || image.PixelHeight!=64)throw new Exception("avatar "+i);
+            }
+        }
+        for(int count=Profiles.Count;count>=2;count--){
+            SetCount(count);
+            if(!order.OrderBy(i=>i).SequenceEqual(Enumerable.Range(0,count)))throw new Exception("visible profiles");
+            for(int i=count;i<Profiles.Count;i++)if(hits[i]!=null)throw new Exception("hidden profile hit");
+            foreach(int mask in new[]{0,1,(1<<count)-2,(1<<count)-1,0x55555 & ((1<<count)-1)}){
+                for(int i=0;i<Profiles.Count;i++)
+                    quotas[i]=i>=count || (mask & (1<<i))!=0?new Quota{week=new Quota.Slot{used_percent=100}}:null;
+                Reflow(1700000000);
+                if(mask!=compactMask)throw new Exception("hidden quota");
+                foreach(bool hide in new[]{true,false}){
+                    Filter(hide);
+                    Warm();
+                    if(Math.Abs(span.Sum()-(order.Length==0?0:360))>.0001)throw new Exception("profile span");
+                    for(int i=0;i<count;i++){
+                        if((hits[i]==null)!=(hide && Compact(i)))throw new Exception("profile visibility");
+                        if(hits[i]==null)continue;
+                        var layout=AccountLayout(i);
+                        if(Index(layout.avatar)!=i || Index(layout.label)!=i || Index(P(182,start[i]+span[i]/2))!=i)
+                            throw new Exception($"profile hit {count}/{mask}/{hide}/{i}");
+                    }
+                }
+            }
+        }
+        SetCount(Profiles.Count);
+        if(order.Length!=Profiles.Count)throw new Exception("restore profile count");
+    }
     internal void CheckHitAreas(){
         for(int x=0;x<Size;x+=4)for(int y=0;y<Size;y+=4){
             var pt=new Point(x,y);
             int expected=-1;
             double r=(pt-new Point(C,C)).Length;
             if(r>=66 && r<=191)
-                for(int i=0;i<Angles.Length;i++)
+                foreach(int i in order)
                     if(hits[i].FillContains(inverse[i].Transform(pt))){expected=i;break;}
             if(Index(pt)!=expected)throw new Exception("hit mismatch "+pt);
         }
@@ -551,7 +610,7 @@ sealed class Face : FrameworkElement {
         d.PushClip(tile);
         d.PushTransform(new TranslateTransform(C,C));
         d.PushTransform(new RotateTransform(width/2));
-        d.PushTransform(new ScaleTransform(1,(i%2==0?1:-1)*Math.Tan(width*Math.PI/360)/Math.Tan(Math.PI/12)));
+        d.PushTransform(new ScaleTransform(1,(i%2==0?1:-1)*Math.Tan(Math.Min(width,120)*Math.PI/360)/Math.Tan(Math.PI/12)));
         d.PushTransform(new TranslateTransform((i%3-1)*5,0));
         d.DrawGeometry(Paint("#FFFFFF",dark?.09:.42),null,glints);
         d.PushTransform(new TranslateTransform(0,1.15));

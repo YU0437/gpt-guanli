@@ -38,6 +38,47 @@ class Wheel : Window {
     readonly System.Diagnostics.Stopwatch uptime=System.Diagnostics.Stopwatch.StartNew();
     int view;
     string Combo=>keys.Caption;
+    static void AddProfileMenus(Forms.ContextMenuStrip menu,Func<int,bool> change,Action<int> signIn){
+        var counts=new Forms.ToolStripMenuItem();
+        var logins=new Forms.ToolStripMenuItem("重新网页登录");
+        void Sync(){
+            int n=Profiles.EnabledCount-1;
+            counts.Text=$"多开数量   {n} 个";
+            for(int i=0;i<counts.DropDownItems.Count;i++){
+                ((Forms.ToolStripMenuItem)counts.DropDownItems[i]).Checked=i+1==n;
+                logins.DropDownItems[i].Available=i<n;
+            }
+        }
+        foreach(int i in Enumerable.Range(1,Profiles.Count-1)){
+            var item=new Forms.ToolStripMenuItem(i+" 个"+(i==Profiles.DefaultNumbered?"（默认）":""));
+            item.Click+=(s,e)=>{if(i+1!=Profiles.EnabledCount && change(i))Sync();};
+            counts.DropDownItems.Add(item);
+            logins.DropDownItems.Add(Profiles.Names[i],null,(s,e)=>signIn(i));
+        }
+        Sync();
+        menu.Items.Add(counts);
+        menu.Items.Add(logins);
+    }
+    bool ChangeNumbered(int n){
+        if(Profiles.LoginTarget>n){
+            Notice("请先完成或取消"+Profiles.Names[Profiles.LoginTarget]+" 的网页登录。");
+            return false;
+        }
+        if(relay!=null){
+            relay.SelectSource(-1);
+            Notice("请先保存需要的接力内容并关闭任务接力窗口，再修改多开数量。");
+            return false;
+        }
+        try{Profiles.SaveNumbered(Profiles.CountFile,n);}
+        catch(Exception ex){Notice("多开数量未更改，无法保存设置 • "+ex.Message);return false;}
+        Profiles.EnabledCount=n+1;
+        face.SetCount(Profiles.EnabledCount);
+        view++;
+        RefreshQuotas();
+        RefreshCounts(true);
+        if(IsVisible)HoverAt(Mouse.GetPosition(face));
+        return true;
+    }
     public Wheel(){
         Title="GPT 轮盘";
         Width=Height=Face.Size;WindowStyle=WindowStyle.None;
@@ -71,10 +112,7 @@ class Wheel : Window {
         }
         menu.Items.Add(bindings);
         menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
-        var loginMenu=new Forms.ToolStripMenuItem("重新网页登录");
-        foreach(int i in Enumerable.Range(1,Profiles.Count-1))
-            loginMenu.DropDownItems.Add(Profiles.Names[i],null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
-        menu.Items.Add(loginMenu);
+        AddProfileMenus(menu,ChangeNumbered,i=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
         menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
         var themeItem=new Forms.ToolStripMenuItem("深色模式"){Checked=face.dark,CheckOnClick=true};
         themeItem.CheckedChanged+=(s,e)=>{
@@ -213,6 +251,7 @@ class Wheel : Window {
     }
     void ShowRelay(int i,RelayFocus current=null){
         if(opening)return;
+        if(i>=Profiles.EnabledCount){i=-1;current=null;}
         relayRequest++;
         relayOpening=false;
         if(IsVisible)Dismiss();
@@ -333,7 +372,7 @@ class Wheel : Window {
         if(refreshing){refreshAgain=true;return;}
         refreshing=true;
         try{
-            var data=await Task.Run(()=>Profiles.Homes.Select(Quota.Read).ToArray());
+            var data=await Task.Run(Profiles.ReadQuotas);
             long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             if(!data.SequenceEqual(face.quotas) || now>=nextQuotaUpdate){
                 nextQuotaUpdate=long.MaxValue;
@@ -354,7 +393,7 @@ class Wheel : Window {
         }catch(Exception ex){WindowHealth.Record(-1,"quota-"+ex.GetType().Name,0);}
         finally{
             refreshing=false;
-            if(refreshAgain){refreshAgain=false;if(IsVisible)RefreshQuotas();}
+            if(refreshAgain){refreshAgain=false;RefreshQuotas();}
         }
     }
     void Open(bool hot){
@@ -660,6 +699,7 @@ class Wheel : Window {
     [STAThread] static int Main(string[] args) {
         try {
             if(args.Contains("--check"))return Check();
+            Profiles.EnabledCount=Profiles.ReadNumbered(Profiles.CountFile)+1;
             if(args.Length==2 && args[0]=="--preview"){new Face().Save(args[1]);return 0;}
             if(args.Contains("--enable-startup")){LoginStart.Set(true);return 0;}
             using(var m=new Mutex(true,@"Local\GPTWheel.Share.1",out bool created)){
@@ -672,7 +712,43 @@ class Wheel : Window {
             }
         }catch(Exception ex){if(args.Contains("--check"))Console.WriteLine(ex);else MessageBox.Show(ex.Message,"GPT 轮盘");return 1;}
     }
+    static void CheckProfileMenus(){
+        string path=Path.Combine(Path.GetTempPath(),Guid.NewGuid()+".mode");
+        try{
+            if(Profiles.ReadNumbered(path)!=4 || Profiles.EnabledCount!=5)throw new Exception("default numbered count");
+            foreach(string text in new[]{"","0","-1","19","four"}){
+                File.WriteAllText(path,text);
+                if(Profiles.ReadNumbered(path)!=4)throw new Exception("invalid count");
+            }
+            int login=-1;
+            using(var menu=new Forms.ContextMenuStrip()){
+                AddProfileMenus(menu,n=>{
+                    Profiles.SaveNumbered(path,n);
+                    Profiles.EnabledCount=Profiles.ReadNumbered(path)+1;
+                    return true;
+                },i=>login=i);
+                var counts=((Forms.ToolStripMenuItem)menu.Items[0]).DropDownItems;
+                var logins=((Forms.ToolStripMenuItem)menu.Items[1]).DropDownItems;
+                foreach(int n in new[]{4,18,1,7,4}){
+                    counts[n-1].PerformClick();
+                    if(Profiles.EnabledCount!=n+1)throw new Exception("profile count round trip");
+                    for(int j=0;j<Profiles.Count-1;j++){
+                        if(((Forms.ToolStripMenuItem)counts[j]).Checked!=(j+1==n) || logins[j].Available!=(j<n))
+                            throw new Exception("profile menu "+n);
+                    }
+                    logins[n-1].PerformClick();
+                    if(login!=n)throw new Exception("login menu target");
+                }
+            }
+            new Face().CheckCounts();
+            Console.WriteLine("Passed: profile settings, tray menu, login choices, 1-18 layouts and embedded avatars.");
+        }finally{File.Delete(path);}
+    }
     static int Check(){
+        // The console self-test has no WinForms message loop to resume async checks.
+        Forms.WindowsFormsSynchronizationContext.AutoInstall=false;
+        CheckProfileMenus();
+        Profiles.EnabledCount=Profiles.Count;
         Regression.Check();
         CheckSwitching().GetAwaiter().GetResult();
         Profiles.CheckLaunch();

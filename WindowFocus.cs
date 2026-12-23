@@ -276,18 +276,18 @@ sealed class WindowFocus : IDisposable {
             if(!Current(target,version))return;
             if(!profiles.ContainsKey(pid))profiles=await Profiles.ProcessesAsync(force:true);
             if(!Current(target,version) || !profiles.Live(pid))return;
-            if(!profiles.TryGetValue(pid,out index))return;
+            if(!profiles.TryGetValue(pid,out index) || index>=Profiles.EnabledCount)return;
             if(!await WindowHealth.Responsive(target,pid) || !Current(target,version) ||
                !WindowHealth.SameWindow(target,pid) || !Profiles.Displayed(target))return;
             var windows=Profiles.Windows(profiles);
             if(windows[index]!=target || !Candidate(target) || !WindowHealth.HasPage(target,pid))return;
-            await MinimizeOthers(target,windows,profiles,()=>Current(target,version) && InputHealth.HasInput(target,pid,true));
+            await MinimizeOthers(target,windows,profiles,()=>index<Profiles.EnabledCount && Current(target,version) && InputHealth.HasInput(target,pid,true));
         }catch(System.Management.ManagementException){}catch(COMException){}catch(UnauthorizedAccessException){}catch(TimeoutException){}
     }
     internal static bool MayMinimize(IntPtr h,IntPtr target)=>h!=IntPtr.Zero && h!=target;
     async Task MinimizeOthers(IntPtr target,IntPtr[] windows,System.Collections.Generic.Dictionary<int,int> profiles,Func<bool> current){
         if(target==IntPtr.Zero || Array.IndexOf(windows,target)<0 || Native.IsIconic(target) || !Native.IsWindowVisible(target))return;
-        for(int i=0;i<windows.Length;i++){
+        for(int i=0;i<Profiles.EnabledCount;i++){
             var h=windows[i];
             if(!MayMinimize(h,target) || !Profiles.Displayed(h))continue;
             int pid,index;
@@ -296,7 +296,7 @@ sealed class WindowFocus : IDisposable {
             if(!current())return;
             if(!await WindowHealth.Responsive(h,pid))continue;
             if(!current() || !Profiles.Displayed(target) || !WindowHealth.IsWindowEnabled(target))return;
-            if(WindowHealth.SameWindow(h,pid) && Profiles.Displayed(h) && WindowHealth.IsWindowEnabled(h))
+            if(i<Profiles.EnabledCount && WindowHealth.SameWindow(h,pid) && Profiles.Displayed(h) && WindowHealth.IsWindowEnabled(h))
                 Native.ShowWindowAsync(h,MinimizeWithoutActivation);
         }
     }

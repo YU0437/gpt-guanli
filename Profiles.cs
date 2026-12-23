@@ -262,7 +262,28 @@ static partial class Profiles {
     static string Local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static string User=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     static string Root=Path.Combine(Local,@"Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\GPTWheelProfiles");
+    // Keep process identities stable even when a running profile is hidden.
     public const int Count=19;
+    internal const int DefaultNumbered=4;
+    internal static readonly string CountFile=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"profile-count.mode");
+    internal static volatile int EnabledCount=DefaultNumbered+1; // includes the default desktop
+    internal static int ReadNumbered(string path){
+        try{
+            if(int.TryParse(File.ReadAllText(path),NumberStyles.Integer,CultureInfo.InvariantCulture,out int n)
+                && n>=1 && n<Count)return n;
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+        return DefaultNumbered;
+    }
+    internal static void SaveNumbered(string path,int n){
+        if(n<1 || n>=Count)throw new ArgumentOutOfRangeException(nameof(n));
+        File.WriteAllText(path,n.ToString(CultureInfo.InvariantCulture));
+    }
+    internal static Quota[] ReadQuotas(){
+        var data=new Quota[Count];
+        int count=EnabledCount;
+        for(int i=0;i<count;i++)data[i]=Quota.Read(Homes[i]);
+        return data;
+    }
     public static readonly string[] Names=Enumerable.Range(0,Count)
         .Select(i=>i==0?"默认":"窗口 "+i.ToString("D2")).ToArray();
     public static readonly string[] Homes=Enumerable.Range(0,Count)

@@ -40,7 +40,7 @@ sealed class RelayFocus {
     internal static RelayFocus Capture(IntPtr hwnd,ProfileMap map){
         if(hwnd==IntPtr.Zero || !Profiles.Displayed(hwnd))return null;
         Native.GetWindowThreadProcessId(hwnd,out int pid);
-        if(!map.TryGetValue(pid,out int i) || !map.Live(pid))return null;
+        if(!map.TryGetValue(pid,out int i) || i>=Profiles.EnabledCount || !map.Live(pid))return null;
         int windows=0;
         bool found=false;
         Profiles.Windows(map,(w,index)=>{

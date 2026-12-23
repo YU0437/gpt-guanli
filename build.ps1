@@ -23,6 +23,9 @@ try {
         '/nologo','/noconfig','/nostdlib+','/optimize+','/debug-','/deterministic+',
         '/codepage:65001','/platform:x64','/resource:Relay.xaml,Relay.xaml','/win32icon:wheel.ico'
     )
+    foreach ($id in @('Default') + (1..18 | ForEach-Object { $_.ToString('D2') })) {
+        $flags += "/resource:avatars\$id.ico,avatars.$id.ico"
+    }
     $work = Join-Path ([IO.Path]::GetTempPath()) ('GPTWheel-' + [guid]::NewGuid().ToString('N'))
     $bundle = Join-Path $work 'GPTWheel'
     [void][IO.Directory]::CreateDirectory($bundle)

@@ -239,7 +239,7 @@ static class Relay {
         if(!Directory.Exists(c.dir))throw new IOException("原工作目录已不存在，无法接力。");
     }
     internal static void Validate(Chat c,Draft draft,int target){
-        if(target<0 || target>=Profiles.Count || target==c.profile)throw new IOException("请选择其他接手账号。");
+        if(target<0 || target>=Profiles.EnabledCount || target==c.profile)throw new IOException("请选择其他接手账号。");
         if(!(Left(Quota.Read(Profiles.Homes[target]))>0))throw new IOException("接手账号没有可确认的可用额度，请刷新。");
         CheckSource(c,draft,RunningTasks.Chats(c.profile));
         foreach(int i in Profiles.Processes().Values.Concat(new[]{c.profile,target}).Distinct()){
