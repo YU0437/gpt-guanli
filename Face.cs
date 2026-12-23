@@ -11,12 +11,12 @@ using System.Collections.Generic;
 sealed class Face : FrameworkElement {
     public const int Size=416;
     const double C=Size/2;
-    static readonly string[] Ink={"#00866D","#2169DF","#8247DE","#D8326D","#BE5909","#007F9E","#936000","#497510","#BF4435","#4950BC"};
-    static readonly string[] Light={"#55E7BC","#73CBFF","#DD9FFF","#FF9FBD","#FFCB76","#71E5F7","#FFE677","#BEF578","#FFA995","#ABB5FF"};
-    static readonly string[] Mid={"#0AB892","#4786FE","#A271FB","#F26090","#F59135","#0EB8D8","#DFAD11","#88BD3D","#F3705B","#727DF6"};
-    static readonly string[] FillTop={"#B0F2DA","#B3DCFF","#E0C8FF","#FFC7DA","#FFDEAD","#BBF5FF","#FFF6B2","#E3F9B9","#FFD5CA","#D8DEFF"};
-    static readonly string[] FillEnd={"#63DBB7","#83B9FF","#C0A0FF","#FF91B3","#FFB461","#6BDBEE","#FFDC51","#B2E569","#FF9982","#A0ABFF"};
-    static readonly string[] FillDark={"#16594F","#214B85","#513780","#863456","#81471D","#13546B","#695618","#405A21","#873E33","#353D82"};
+    static readonly string[] Ink={"#00866D","#2169DF","#8247DE","#D8326D","#BE5909","#007F9E","#936000","#497510","#BF4435","#4950BC","#AF3345","#946115","#29657C","#006C68","#9E4714","#94610B","#8452A9","#866100","#924B34"};
+    static readonly string[] Light={"#55E7BC","#73CBFF","#DD9FFF","#FF9FBD","#FFCB76","#71E5F7","#FFE677","#BEF578","#FFA995","#ABB5FF","#FF99A7","#FFDB97","#A0DFEE","#69F3E0","#FFC18D","#FFD076","#E5BBFF","#FFE961","#FFBCA5"};
+    static readonly string[] Mid={"#0AB892","#4786FE","#A271FB","#F26090","#F59135","#0EB8D8","#DFAD11","#88BD3D","#F3705B","#727DF6","#E14C60","#E4A046","#4898AE","#16B8A9","#EB803E","#D89129","#BA81E6","#F0BE17","#C57554"};
+    static readonly string[] FillTop={"#B0F2DA","#B3DCFF","#E0C8FF","#FFC7DA","#FFDEAD","#BBF5FF","#FFF6B2","#E3F9B9","#FFD5CA","#D8DEFF","#FFCDD4","#FFE8B8","#CFEDF6","#A0F0E6","#FFE2CD","#FFEAC2","#F4E3FF","#FFF6B6","#F6DFD4"};
+    static readonly string[] FillEnd={"#63DBB7","#83B9FF","#C0A0FF","#FF91B3","#FFB461","#6BDBEE","#FFDC51","#B2E569","#FF9982","#A0ABFF","#FF8498","#FFC258","#89CDDD","#51D4C3","#FFAB70","#F9BA53","#D7AEFF","#FFE465","#EBA488"};
+    static readonly string[] FillDark={"#16594F","#214B85","#513780","#863456","#81471D","#13546B","#695618","#405A21","#873E33","#353D82","#832D40","#73501C","#244B60","#104B50","#78421E","#684416","#593A76","#675513","#673C2F"};
     internal static ImageSource Portrait(int i,bool gray=false){
         var art=new DrawingGroup();
         using(var d=art.Open()){
@@ -31,14 +31,15 @@ sealed class Face : FrameworkElement {
         return image;
     }
     const double Sweep=360.0/Profiles.Count;
-    static readonly int[] Slots={9,1,2,8,0,3,7,4,6,5};
+    const double CompactSweep=Sweep*.98;
+    static readonly int[] Slots={18,1,2,17,0,6,13,7,12,8,3,16,11,9,10,4,15,5,14};
     static readonly double[] Angles=Slots.Select(slot=>-90+(slot-.5)*Sweep).ToArray();
     static readonly int[] BySlot=Enumerable.Range(0,Profiles.Count).OrderBy(i=>Slots[i]).ToArray();
     readonly double[] start=new double[Profiles.Count],span=new double[Profiles.Count];
     readonly Matrix[] inverse=new Matrix[Profiles.Count];
     readonly Geometry[] hits=new Geometry[Profiles.Count];
     int[] order=BySlot;
-    int compactMask=-1,weeklyMask;
+    int compactMask=-1,weeklyMask,fiveMask;
     int liveMask;
     internal int openMask {
         get=>liveMask;
@@ -53,6 +54,7 @@ sealed class Face : FrameworkElement {
     internal bool centerHot;
     internal static bool Center(Point p)=>(p-new Point(C,C)).LengthSquared<=61*61;
     public Face(){
+        RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.HighQuality);
         ArrangeSectors(0);
         IsVisibleChanged+=(s,e)=>SyncMotion();
     }
@@ -66,12 +68,14 @@ sealed class Face : FrameworkElement {
     bool WeeklyEmpty(int i)=>(weeklyMask & (1<<i))!=0;
     internal bool ExitOnRightClick(int i,bool shift)=>!shift && Compact(i);
     internal bool Reflow(long now){
-        int mask=0,weekly=0;
+        int five=0,weekly=0;
         for(int i=0;i<Profiles.Count;i++){
             var q=quotas[i];
-            if(q?.Exhausted(now)==true)mask|=1<<i;
+            if(q?.shortTerm?.LeftAt(now)==0)five|=1<<i;
             if(q?.week?.LeftAt(now)==0)weekly|=1<<i;
         }
+        fiveMask=five;
+        int mask=five|weekly;
         if(weeklyMask!=weekly){
             weeklyMask=weekly;
             if(mask==compactMask)SyncMotion();
@@ -84,7 +88,7 @@ sealed class Face : FrameworkElement {
         compactMask=mask;
         int empty=BySlot.Count(Compact),available=Profiles.Count-empty;
         // Cap the largest sector at a quarter circle, even with one usable account.
-        double narrow=empty==0?Sweep:Math.Max(30,(360.0-90*available)/empty);
+        double narrow=empty==0?Sweep:Math.Max(CompactSweep,(360.0-90*available)/empty);
         double wide=available==0?Sweep:(360-empty*narrow)/available;
         double angle=-90-Sweep/2;
         order=BySlot;
@@ -217,8 +221,10 @@ sealed class Face : FrameworkElement {
             s.ArcTo(Edge(r-1.1,20,true),new Size(r,r),0,false,SweepDirection.Clockwise,true,false);
             s.QuadraticBezierTo(Edge(r,3,true),Edge(r-17,3,true),true,false);
             s.LineTo(Edge(79,3,true),true,false);
-            s.QuadraticBezierTo(Edge(67,3,true),Edge(65,15,true),true,false);
-            s.ArcTo(Edge(65,15),new Size(67,67),0,false,SweepDirection.Counterclockwise,true,false);
+            // Narrow sectors need space between the two rounded inner corners.
+            double inner=Math.Min(15,65*Math.Tan(Math.Min(width,90)*Math.PI/360)-1);
+            s.QuadraticBezierTo(Edge(67,3,true),Edge(65,inner,true),true,false);
+            s.ArcTo(Edge(65,inner),new Size(67,67),0,false,SweepDirection.Counterclockwise,true,false);
             s.QuadraticBezierTo(Edge(67,3),Edge(79,3),true,false);
         }
         g.Freeze();tiles[(r,width)]=g;return g;
@@ -252,7 +258,7 @@ sealed class Face : FrameworkElement {
         g.Freeze();fills[(width,percent)]=g;return g;
     }
     internal static void CheckArea(){
-        foreach(double width in new[]{30.0,Sweep,60,67.5,72,80,90,120,180,360})
+        foreach(double width in new[]{CompactSweep,Sweep,60,67.5,72,80,90,120,180,360})
         foreach(double n in new double[]{0,1,10,25,50,57,75,99,100}){
             var measured=Area(Fill(n,width))*100/Area(Tile(172,width));
             if(Math.Abs(measured-n)>.05)throw new Exception("area "+n+" / "+measured);
@@ -339,7 +345,8 @@ sealed class Face : FrameworkElement {
         }
         art.Freeze();return trails[key]=art;
     }
-    double SectorScale(int i)=>Compact(i)?.59:Math.Min(1,span[i]/45);
+    double SectorScale(int i)=>Compact(i)?.48:Math.Min(1,span[i]/45);
+    const double CompactInfoScale=.76;
     // Keep text horizontal. On the two sides there is room beside the avatar.
     (Point avatar,Point label,Point battery) AccountLayout(int i){
         double angle=start[i]+span[i]/2;
@@ -349,14 +356,13 @@ sealed class Face : FrameworkElement {
             return (new Point(p.X,p.Y-(i==active?15:12)*scale),new Point(p.X,p.Y+30*scale),new Point());
         }
         double dy=Math.Sin(angle*Math.PI/180);
-        bool side=Math.Abs(dy)<.51;
-        var avatar=P(side?93:dy>0?103:145,angle);
-        var info=P(dy<-.51?105:141,angle);
-        if(!side){
-            avatar.Y-=dy>0 && dy<.8?6:1;
-            if(dy>0)info.Y+=2;
-        }
-        return (avatar,new Point(info.X,info.Y-9),new Point(info.X,info.Y+9));
+        var avatar=P(99,angle);
+        var info=P(151,angle);
+        // Keep the horizontal countdown inside narrow diagonal sectors.
+        double dx=Math.Cos(angle*Math.PI/180);
+        info.X+=2.25*dy*dx;
+        info.Y-=2.25*dx*dx;
+        return (avatar,new Point(info.X,info.Y-9*CompactInfoScale),new Point(info.X,info.Y+9*CompactInfoScale));
     }
     static readonly Geometry bolt=Geometry.Parse("M -11,-9 L -16,-3 -13,-3 -14,1 -9,-5 -12,-5 Z");
     static readonly string[] rainbowDark={"#FF596F","#FF9A43","#FFE04B","#51E683","#35D8F7","#668FFF","#CB81FF"};
@@ -398,7 +404,7 @@ sealed class Face : FrameworkElement {
             d.DrawDrawing(Trail(i));
             d.Pop();d.Pop();d.Pop();
         }
-        double badgeScale=small?.66:SectorScale(i);
+        double badgeScale=small?.54:SectorScale(i);
         if(badgeScale<1)d.PushTransform(new ScaleTransform(badgeScale,badgeScale,x,y));
         Badge(d,i,x,y,hot);
         if(badgeScale<1)d.Pop();
@@ -406,7 +412,7 @@ sealed class Face : FrameworkElement {
     void FilterGlyph(DrawingContext d){
         var p=new Pen(Paint(centerHot?(dark?"#71E5F7":"#2169DF"):Primary),1.8){
             LineJoin=PenLineJoin.Round,StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
-        d.PushTransform(new TranslateTransform(C,C-21));
+        d.PushTransform(new TranslateTransform(C,C-28));
         d.DrawGeometry(null,p,Geometry.Parse("M -13,0 Q 0,-17 13,0 Q 0,17 -13,0 Z"));
         d.DrawEllipse(null,p,new Point(),3.5,3.5);
         if(!HideEmpty)d.DrawLine(p,new Point(-10,-10),new Point(10,10));
@@ -421,7 +427,7 @@ sealed class Face : FrameworkElement {
         if(s?.EstimatedFull==true)return "重置后估算";
         var t=s?.Reset;
         if(!t.HasValue || t.Value<=DateTimeOffset.Now)return "";
-        return t.Value.ToString(t.Value.Date==DateTime.Today?"HH:mm 重置":"M/d HH:mm 重置");
+        return t.Value.ToString(t.Value.Date==DateTime.Today?"HH:mm:ss 重置":"M/d HH:mm 重置");
     }
     public int Index(Point pt) {
         double x=pt.X-C,y=pt.Y-C,r=Math.Sqrt(x*x+y*y);
@@ -449,7 +455,18 @@ sealed class Face : FrameworkElement {
         const long now=1700000000;
         if(!Center(new Point(C,C)) || !Center(new Point(C+60,C)) || Center(new Point(C+64,C)))
             throw new Exception("filter target");
-        for(int mask=0;mask<=all;mask++){
+        // Rotate every bank size across the wheel, plus scattered restrictions.
+        var masks=new HashSet<int>{0,all,all & 0x55555,all & 0xAAAAA};
+        for(int first=0;first<Profiles.Count;first++){
+            int bank=0;
+            for(int n=0;n<Profiles.Count;n++){
+                bank|=1<<BySlot[(first+n)%Profiles.Count];
+                masks.Add(bank);
+            }
+        }
+        var random=new Random(42);
+        for(int n=0;n<1024;n++)masks.Add(random.Next(all+1));
+        foreach(int mask in masks){
             for(int i=0;i<Profiles.Count;i++){
                 bool empty=(mask & (1<<i))!=0;
                 quotas[i]=new Quota{
@@ -474,9 +491,9 @@ sealed class Face : FrameworkElement {
                    Index(P(182,middle))!=i || Index(P(130,start[i]))!=-1)
                     throw new Exception("compact hit "+mask+" / "+i);
                 if(Compact(i)){
-                    foreach(double dx in new[]{-21.0,21.0})
+                    foreach(double dx in new[]{-21.25,21.25})
                     foreach(double dy in new[]{-9.0,11.0})
-                        if(Index(new Point(layout.battery.X+dx,layout.battery.Y+dy))!=i)
+                        if(Index(new Point(layout.battery.X+dx*CompactInfoScale,layout.battery.Y+dy*CompactInfoScale))!=i)
                             throw new Exception("battery outside sector "+mask+" / "+i+" / "+middle);
                 }
             }
@@ -507,11 +524,15 @@ sealed class Face : FrameworkElement {
         quotas=new Quota[Profiles.Count];
         quotas[1]=new Quota{shortTerm=new Quota.Slot{window_minutes=300,used_percent=100,resets_at=now},
             week=new Quota.Slot{window_minutes=10080,used_percent=100,resets_at=now+5}};
+        Filter(true);
+        Reflow(now-1);
+        if(fiveMask!=2 || weeklyMask!=2 || order.Contains(1))throw new Exception("double restriction");
         Reflow(now);
-        if(compactMask!=2)throw new Exception("weekly limit still empty");
+        if(compactMask!=2 || fiveMask!=0 || weeklyMask!=2 || order.Contains(1))throw new Exception("weekly limit still empty");
         Reflow(now+5);
-        if(compactMask!=0)throw new Exception("both limits restored");
-        Console.WriteLine($"Passed: {all+1} quota layouts, grouping, filter toggle, hidden hits, glow, right click and reset.");
+        if(compactMask!=0 || !order.Contains(1))throw new Exception("both limits restored");
+        Filter(false);
+        Console.WriteLine($"Passed: {masks.Count} quota layouts, grouping, filter toggle, hidden hits, glow, right click and reset.");
     }
     // Fractures use the sector's radial axis. Keep every shard inside the
     // original tile so cracks never change hit testing or reach the next tile.
@@ -595,9 +616,15 @@ sealed class Face : FrameworkElement {
             if(small && !hot && i!=active)d.Pop();
             if(scale<1)d.Pop();
             var label=layout.label;
+            if(small)d.PushTransform(new ScaleTransform(CompactInfoScale,CompactInfoScale,label.X,label.Y));
             Text(d,Profiles.Names[i],label.X,label.Y,Math.Max(11.5,15*scale),gray?Silver:small && !hot?Muted:Primary,true);
             if(i==active)d.DrawRoundedRectangle(Paint(Accent(i)),null,new Rect(label.X-9,label.Y+13*scale,18,small?2:3),1.5,1.5);
-            if(small)Recovery(d,layout.battery,minutes,gray);
+            if(small){
+                d.Pop();
+                d.PushTransform(new ScaleTransform(CompactInfoScale,CompactInfoScale,layout.battery.X,layout.battery.Y));
+                Recovery(d,layout.battery,minutes,gray);
+                d.Pop();
+            }
         }
         art.Freeze();
         return sectors[key]=new Sector{art=art,dark=dark,active=active==i,avatar=avatar,left=left,week=week,minutes=minutes};
@@ -627,19 +654,28 @@ sealed class Face : FrameworkElement {
             if(active>=0)Text(d,Profiles.Names[active],C,C+26,12,color,true);
         }else if(hover<0) {
             FilterGlyph(d);
-            Text(d,HideEmpty?"显示全部":"隐藏空额度",C,C+5,14,Primary,true);
+            Text(d,HideEmpty?"显示全部":"隐藏空额度",C,C-5,14,Primary,true);
             int empty=BySlot.Count(Compact);
-            Text(d,(HideEmpty?"已隐藏 ":"已用尽 ")+empty+" 个",C,C+26,11,Muted);
+            Text(d,(HideEmpty?"已隐藏 ":"已用尽 ")+empty+" 个",C,C+15,11,Muted);
+            if(empty>0){
+                int week=BySlot.Count(WeeklyEmpty);
+                int five=BySlot.Count(i=>(fiveMask & (1<<i))!=0);
+                Text(d,$"周 {week} · 5 小时 {five}",C,C+32,10.5,Muted);
+            }
         }else if(quotas[hover]==null){
             Text(d,Profiles.Names[hover],C,C-11,15,Accent(hover),true);
             Text(d,"暂无额度记录",C,C+12,12,Muted);
         }else{
             var q=quotas[hover];
             bool weekly=WeeklyEmpty(hover);
-            if(weekly)Text(d,Profiles.Names[hover],C,C-33,13,Silver,true);
+            if(weekly){
+                Text(d,Profiles.Names[hover],C,C-36,13,Silver,true);
+                Text(d,"5 小时 "+Value(q.shortTerm)+(q.shortTerm?.EstimatedFull==true?" (估)":""),
+                    C,C+14,10.5,Muted);
+            }
             for(int j=weekly?1:0;j<2;j++) {
                 var s=j==0?q?.shortTerm:q?.week;
-                double y=C+(weekly?-10:j==0?-33:17);
+                double y=C+(weekly?-16:j==0?-33:17);
                 Text(d,j==0?"5 小时":"周额度",C-37,y,11.5,Muted,false,-1);
                 Text(d,Value(s),C+37,y,s?.Left!=null?15:11,Accent(hover),true,1);
                 Text(d,Reset(s),C,y+15,10.5,Muted);
@@ -651,7 +687,7 @@ sealed class Face : FrameworkElement {
                 else if(running[hover]>0)hint="任务中 · 暂不退出";
                 else hint=stamp+" · 右键退出";
             }
-            Text(d,hint,C,C+(weekly?29:0),10.5,Muted);
+            Text(d,hint,C,C+(weekly?32:0),10.5,Muted);
         }
     }
     public void Save(string path) {

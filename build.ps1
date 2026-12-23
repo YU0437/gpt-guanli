@@ -15,7 +15,7 @@ try {
         'WPF\UIAutomationClient','WPF\UIAutomationTypes'
     ) | ForEach-Object { "/r:$fx\$_.dll" }
     $sources = @(
-        'Launcher.cs','Profiles.cs','Face.cs','Wheel.cs','Options.cs','RunningTasks.cs',
+        'Launcher.cs','BrowserLogin.cs','Profiles.cs','Face.cs','Wheel.cs','Options.cs','RunningTasks.cs',
         'WindowFocus.cs','Regression.cs','MemoryCare.cs','ProfileExit.cs',
         'Relay.cs','RelayFocus.cs','RelayWindow.cs'
     )

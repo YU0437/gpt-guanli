@@ -71,6 +71,10 @@ class Wheel : Window {
         }
         menu.Items.Add(bindings);
         menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
+        var loginMenu=new Forms.ToolStripMenuItem("重新网页登录");
+        foreach(int i in Enumerable.Range(1,Profiles.Count-1))
+            loginMenu.DropDownItems.Add(Profiles.Names[i],null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
+        menu.Items.Add(loginMenu);
         menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
         var themeItem=new Forms.ToolStripMenuItem("深色模式"){Checked=face.dark,CheckOnClick=true};
         themeItem.CheckedChanged+=(s,e)=>{
@@ -113,7 +117,7 @@ class Wheel : Window {
         tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location),
             Text="GPT 轮盘 · "+Combo,ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Dispatcher.BeginInvoke(new Action(()=>Open(false)));};
-        Closed+=(s,e)=>{release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
+        Closed+=(s,e)=>{login?.Cancel();release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
         monitor=new RelayMonitor(Notice);
         Closed+=(s,e)=>monitor.Stop();
         MouseMove+=(s,e)=>HoverAt(e.GetPosition(face));
@@ -149,6 +153,41 @@ class Wheel : Window {
         if(keys.Selected!=preferred)Notice("无法启用 "+preferred.label+"，当前方式为 "+Combo+"。");
     }
     void Notice(string text)=>tray.ShowBalloonTip(3500,"GPT 轮盘",text,Forms.ToolTipIcon.Info);
+    BrowserLogin login;
+    async void SignIn(int i,bool fromWheel=false){
+        string title=Profiles.Names[i]+" · 网页登录";
+        if(Profiles.LoginTarget>=0){
+            if(login!=null && login.IsVisible){login.WindowState=WindowState.Normal;login.Activate();}
+            Notice(Profiles.Names[Profiles.LoginTarget]+" 正在登录，请先完成或取消。");
+            return;
+        }
+        Profiles.LoginTarget=i;
+        try{
+            var desktop=Profiles.FindCodex();
+            bool hasLogin;
+            try{hasLogin=await Task.Run(()=>Profiles.HasLogin(i,desktop));}
+            catch(Exception ex) when(fromWheel && (ex is FileNotFoundException || ex is TimeoutException ||
+                ex is System.ComponentModel.Win32Exception)){
+                Notice("无法检查本机登录状态，将直接打开桌面端。");
+                Profiles.LoginTarget=-1;
+                Profiles.Launch(i);
+                return;
+            }
+            if(!fromWheel || !hasLogin){
+                if((await Profiles.ProcessesAsync(i,true)).ContainsValue(i)){
+                    MessageBox.Show("请先保存工作，取消之前的授权并完全退出"+Profiles.Names[i]+"，再选择此编号。",title);
+                    return;
+                }
+                if(hasLogin && MessageBox.Show("此编号已有登录记录，重新授权可能更换账号。继续网页登录吗？",
+                    title,MessageBoxButton.OKCancel,MessageBoxImage.Question,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
+                login=new BrowserLogin(i);
+                if(!await login.Run(i,desktop,hasLogin))return;
+            }
+            Profiles.LoginTarget=-1;
+            Profiles.Launch(i);
+        }catch(Exception ex){MessageBox.Show(ex.Message,title,MessageBoxButton.OK,MessageBoxImage.Warning);}
+        finally{login=null;Profiles.LoginTarget=-1;}
+    }
     int relayRequest;
     bool relayOpening;
     async void RelayFromShortcut(IntPtr foreground){
@@ -458,6 +497,11 @@ class Wheel : Window {
             if(h==IntPtr.Zero){
                 if(recover){outcome="no-window";Notice(Profiles.Names[i]+" 没有可恢复的窗口。");return;}
                 Dismiss();
+                if(i>0 && !fresh.ContainsValue(i)){
+                    SignIn(i,true);
+                    outcome="login-check";
+                    return;
+                }
                 await Task.Run(()=>Profiles.Launch(i));
                 outcome="launch";
                 return;
@@ -621,7 +665,7 @@ class Wheel : Window {
             using(var m=new Mutex(true,@"Local\GPTWheel.Share.1",out bool created)){
                 if(!created){if(args.Contains("--startup"))return 0; MessageBox.Show("轮盘已在运行。将鼠标移到托盘彩色圆环上可查看快捷键。","GPT 轮盘");return 0;}
                 foreach(string k in Environment.GetEnvironmentVariables().Keys)
-                    if(new[]{"CODEX_","OPENAI_","CHATGPT_","ANTHROPIC_"}.Any(prefix=>k.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)))Environment.SetEnvironmentVariable(k,null);
+                    if(Profiles.RemoveInheritedSetting(k))Environment.SetEnvironmentVariable(k,null);
                 var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
                 var wheel=new Wheel();
                 return app.Run();
@@ -632,6 +676,7 @@ class Wheel : Window {
         Regression.Check();
         CheckSwitching().GetAwaiter().GetResult();
         Profiles.CheckLaunch();
+        BrowserLogin.Check();
         new RelayWindow(0,false,sample:true).Close();
         Face.CheckArea();
         new Face().Warm();
@@ -646,13 +691,18 @@ class Wheel : Window {
         if(Profiles.DisplayedIndex(IntPtr.Zero,sample,x=>false,()=>order)!=-1 ||
            Profiles.DisplayedIndex(new IntPtr(99),sample,x=>true,()=>order)!=Profiles.Count-1)throw new Exception("window order");
         var f=new Face();
-        var centers=new[]{new Point(139,113),new Point(277,113),new Point(320,172),new Point(96,172),new Point(208,90),new Point(320,244),new Point(96,244),new Point(277,303),new Point(139,303),new Point(208,326)};
-        if(!centers.Select(f.Index).SequenceEqual(Enumerable.Range(0,Profiles.Count)) ||
+        var clockwise=new[]{4,1,2,10,15,17,5,7,9,13,14,12,8,6,18,16,11,3,0};
+        var centers=Enumerable.Range(0,Profiles.Count).Select(k=>k*2*Math.PI/Profiles.Count)
+            .Select(a=>new Point(208+118*Math.Sin(a),208-118*Math.Cos(a)));
+        if(!centers.Select(f.Index).SequenceEqual(clockwise) ||
            f.Index(new Point(208,208))!=-1 || f.Index(new Point(2,2))!=-1)throw new Exception("hit testing");
         if(Profiles.Names.Length!=Profiles.Count || Profiles.Homes.Length!=Profiles.Count)throw new Exception("profile count");
         if(f.Index(new Point(208,78))!=4 || f.Index(new Point(208,120))!=4 || f.Index(new Point(208,26))!=4)throw new Exception("04 placement");
-        if(f.Index(new Point(381,264))!=5 || f.Index(new Point(35,264))!=6 || f.Index(new Point(315,355))!=7 ||
-           f.Index(new Point(101,355))!=8 || f.Index(new Point(208,390))!=9)throw new Exception("05/06/07/08/09 placement");
+        if(f.Index(new Point(360,108))!=10 || f.Index(new Point(56,108))!=11 ||
+           f.Index(new Point(384,163))!=15 || f.Index(new Point(32,163))!=16 ||
+           f.Index(new Point(295,368))!=9 || f.Index(new Point(121,368))!=12 ||
+           f.Index(new Point(238,388))!=13 || f.Index(new Point(178,388))!=14 ||
+           f.Index(new Point(389,223))!=17 || f.Index(new Point(27,223))!=18)throw new Exception("outer sector placement");
         if(Profiles.Identify("ChatGPT.exe --user-data-dir=other","")!=-1)throw new Exception("unknown window");
         if(new Quota.Slot{used_percent=13,resets_at=1000}.Left!=null || new Quota.Slot{used_percent=13}.Left!=87)throw new Exception("limits");
         return 0;

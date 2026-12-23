@@ -262,7 +262,7 @@ static partial class Profiles {
     static string Local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static string User=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     static string Root=Path.Combine(Local,@"Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\GPTWheelProfiles");
-    public const int Count=10;
+    public const int Count=19;
     public static readonly string[] Names=Enumerable.Range(0,Count)
         .Select(i=>i==0?"默认":"窗口 "+i.ToString("D2")).ToArray();
     public static readonly string[] Homes=Enumerable.Range(0,Count)
@@ -273,7 +273,7 @@ static partial class Profiles {
         if(!m.Success)return !cmd.Contains("--user-data-dir") && exe!=null && exe.IndexOf(@"\WindowsApps\OpenAI.Codex_",StringComparison.OrdinalIgnoreCase)>=0 ? 0:-1;
         var dir=(m.Groups[1].Value+m.Groups[2].Value).TrimEnd('\\');
         for(int i=1;i<Count;i++){
-            var suffix=@"Account-0"+i+@"\desktop-data";
+            var suffix="Account-"+i.ToString("D2")+@"\desktop-data";
             if(dir.Equals(Path.Combine(Root,suffix),StringComparison.OrdinalIgnoreCase))return i;
         }
         return -1;
