@@ -114,6 +114,17 @@ class Wheel : Window {
         menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
         AddProfileMenus(menu,ChangeNumbered,i=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
         menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
+        var pending=new Forms.ToolStripMenuItem("自动接力");
+        menu.Items.Add(pending);
+        menu.Opening+=(s,e)=>{
+            pending.DropDownItems.Clear();
+            for(int i=0;i<Profiles.Count;i++){
+                var job=monitor.For(i);
+                if(job==null)continue;
+                pending.DropDownItems.Add(Profiles.Names[i]+" · "+job.status+"    取消",null,(o,a)=>monitor.Cancel(job));
+            }
+            pending.Visible=pending.DropDownItems.Count>0;
+        };
         var themeItem=new Forms.ToolStripMenuItem("深色模式"){Checked=face.dark,CheckOnClick=true};
         themeItem.CheckedChanged+=(s,e)=>{
             face.dark=themeItem.Checked;
@@ -155,9 +166,8 @@ class Wheel : Window {
         tray=new Forms.NotifyIcon{Icon=System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location),
             Text="GPT 轮盘 · "+Combo,ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Dispatcher.BeginInvoke(new Action(()=>Open(false)));};
-        Closed+=(s,e)=>{login?.Cancel();release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
         monitor=new RelayMonitor(Notice);
-        Closed+=(s,e)=>monitor.Stop();
+        Closed+=(s,e)=>{monitor.Stop();login?.Cancel();release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
         MouseMove+=(s,e)=>HoverAt(e.GetPosition(face));
         MouseLeave+=(s,e)=>Hover(-1);
         MouseLeftButtonDown+=(s,e)=>{e.Handled=true;ClickAt(e.GetPosition(face),false);};
@@ -239,15 +249,22 @@ class Wheel : Window {
         }
         relayOpening=true;
         RelayFocus current=null;
+        Relay.Chat task=null;
         if(foreground!=IntPtr.Zero && foreground==Native.GetForegroundWindow()){
             try{
                 var profiles=await Profiles.ProcessesAsync();
                 current=await Task.Run(()=>RelayFocus.Capture(foreground,profiles));
+                if(current?.id!=null)task=await Task.Run(()=>{
+                    var chats=RunningTasks.Chats(current.profile,current.id);
+                    int n=current.Match(chats);
+                    return n>=0 && current.StillCurrent(chats[n])?chats[n]:null;
+                });
             }catch(Exception){/* Preserve the normal account picker if the window is unavailable. */}
         }
         if(request!=relayRequest)return;
         relayOpening=false;
         if(foreground!=Native.GetForegroundWindow())return;
+        if(AutoRelay.Running(task) && !monitor.Reserved(task.profile) && monitor.Arm(task))return;
         ShowRelay(current?.profile??-1,current);
     }
     void ShowRelay(int i,RelayFocus current=null){
@@ -257,7 +274,7 @@ class Wheel : Window {
         relayOpening=false;
         if(IsVisible)Dismiss();
         if(relay==null){
-            relay=new RelayWindow(i,face.dark,initial:current);
+            relay=new RelayWindow(i,face.dark,initial:current,monitor:monitor);
             relay.Closed+=(s,e)=>relay=null;
         }
         relay.SelectSource(i,current);

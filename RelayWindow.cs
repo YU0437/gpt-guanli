@@ -22,16 +22,18 @@ sealed class RelayWindow : Window {
     string action="读取中";
     readonly RichTextBox preview;
     readonly TextBlock folder,status;
-    readonly Button refresh,copy,edit;
+    readonly Button refresh,copy,edit,automatic;
+    readonly RelayMonitor monitor;
     readonly Brush ink,muted,accent,warning;
     Relay.Draft draft;
     RelayFocus shortcut;
     int version;
-    bool sending,closed,requested,bindingSource;
+    bool sending,closed,requested,bindingSource,edited;
     string prepared;
     sealed class Choice {
         internal int index;
         internal List<Relay.Chat> items;
+        internal bool idle;
         internal string error;
         public bool NeedsRelay=>items?.FirstOrDefault()?.NeedsRelay==true;
         public string Name=>Profiles.Names[index];
@@ -73,12 +75,14 @@ sealed class RelayWindow : Window {
         requested=false;dial.active=i;toast.Visibility=Visibility.Collapsed;Controls();
     }
     void SetTargets(Quota[] data){
-        targets=Enumerable.Range(0,Profiles.EnabledCount).Where(i=>i!=(source.SelectedItem as Choice)?.index && Relay.Left(data[i])>0)
+        targets=source.Items.Cast<Choice>().Where(a=>a.idle).Select(a=>a.index)
+            .Where(i=>i!=(source.SelectedItem as Choice)?.index && Relay.Left(data[i])>0 && monitor?.Reserved(i)!=true)
             .OrderByDescending(i=>data[i].shortTerm?.Left!=null && data[i].week?.Left!=null)
             .ThenByDescending(i=>Relay.Left(data[i])).ThenByDescending(i=>data[i].shortTerm?.Left).ToArray();
         dial.RelayTargets(data,targets);
     }
-    internal RelayWindow(int index,bool dark,bool sample=false,RelayFocus initial=null){
+    internal RelayWindow(int index,bool dark,bool sample=false,RelayFocus initial=null,RelayMonitor monitor=null){
+        this.monitor=monitor;
         Title="任务接力 · GPT 轮盘";
         WindowStartupLocation=WindowStartupLocation.CenterScreen;
         WindowStyle=WindowStyle.None;AllowsTransparency=true;Background=Brushes.Transparent;
@@ -107,6 +111,7 @@ sealed class RelayWindow : Window {
         preview=Get<RichTextBox>("preview");status=Get<TextBlock>("status");folder=Get<TextBlock>("folder");
         editor=Get<Border>("editor");toast=Get<Border>("toast");editLabel=Get<TextBlock>("editLabel");
         refresh=Get<Button>("refresh");copy=Get<Button>("copy");edit=Get<Button>("edit");var cancel=Get<Button>("cancel");
+        automatic=Get<Button>("automatic");
         dial.dark=dark;
         Get<Grid>("body").Children.Insert(0,dial);
         dial.MouseMove+=(s,e)=>Pointer(e.GetPosition(dial));
@@ -140,10 +145,20 @@ sealed class RelayWindow : Window {
         source.SelectionChanged+=(s,e)=>{if(!bindingSource && source.SelectedItem is Choice current)Reload(false,current.index);};
         refresh.Click+=(s,e)=>Reload(true);
         chats.SelectionChanged+=(s,e)=>SelectChat();
-        preview.TextChanged+=(s,e)=>{prepared=null;requested=false;Controls();};
+        preview.TextChanged+=(s,e)=>{edited=true;prepared=null;requested=false;Controls();};
 
         edit.Click+=(s,e)=>TogglePreview();
         copy.Click+=(s,e)=>Transfer(true);
+        automatic.Click+=(s,e)=>{
+            if(!(chats.SelectedItem is Relay.Chat chat) || monitor==null)return;
+            var job=monitor.For(chat.profile);
+            if(job!=null && job.Id==chat.id){monitor.Cancel(job);Reload(true);return;}
+            if(monitor.Arm(chat))Close();
+        };
+        if(monitor!=null){
+            monitor.Changed+=Controls;
+            Closed+=(s,e)=>monitor.Changed-=Controls;
+        }
         cancel.Click+=(s,e)=>Close();
         PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape){if(editor.IsVisible)TogglePreview();else Close();}};
         Closing+=(s,e)=>{if(sending)e.Cancel=true;else closed=true;};
@@ -173,19 +188,30 @@ sealed class RelayWindow : Window {
         toast.Visibility=Visibility.Visible;timeout.Stop();timeout.Start();
     }
     void Controls(){
+        var chat=chats.SelectedItem as Relay.Chat;
+        var job=chat==null?null:monitor?.For(chat.profile);
+        bool armed=job!=null && job.Id==chat.id;
+        automatic.Content=armed?"取消自动接力":"自动接力 · "+AutoRelay.Threshold+"%";
+        automatic.ToolTip=armed?job.status:edited?"请刷新后使用自动摘要，预览编辑仅用于手动接力":
+            "五小时剩余 5% 时停止这一轮，自动生成摘要并发给空闲账号。无人接手时挂起。";
+        automatic.IsEnabled=monitor!=null && !sending && (armed || (chat!=null && job==null && !edited &&
+            !requested && draft!=null && AutoRelay.CanArm(chat,dial.quotas[chat.profile])));
         ready=!sending && draft!=null && !string.IsNullOrWhiteSpace(TextValue) &&
-            dial.active>=0 && (chats.SelectedItem as Relay.Chat)?.idle==true;
+            !armed && dial.active>=0 && monitor?.Reserved(dial.active)!=true && chat?.idle==true;
         copy.IsEnabled=ready;
         edit.IsEnabled=!sending && (draft!=null || editor.Visibility==Visibility.Visible);
         source.IsEnabled=chats.IsEnabled=refresh.IsEnabled=!sending;
-        preview.IsReadOnly=sending || draft==null;
-        dial.relayAction=sending?"准备中":requested?"已请求":ready?(shortcut!=null?"确认发送":"一键接力"):
-            draft!=null && dial.active<0?"暂无额度":draft!=null && (chats.SelectedItem as Relay.Chat)?.idle==true?"内容为空":action;
+        preview.IsReadOnly=sending || draft==null || armed;
+        dial.relayAction=sending?"准备中":armed?job.Badge:
+            requested?"已请求":ready?(shortcut!=null?"确认发送":"一键接力"):
+            draft!=null && (dial.active<0 || monitor?.Reserved(dial.active)==true)?"暂无空闲":draft!=null && chat?.idle==true?"内容为空":action;
+        dial.relayHint=draft==null?null:armed?(job.Suspended?"有可用账号后自动继续":job.status):
+            automatic.IsEnabled?"开启自动接力后，有空闲账号时会继续":"可稍后刷新账号状态和额度";
         dial.InvalidateVisual();
     }
     static Choice ReadChoice(int i){
         var choice=new Choice{index=i};
-        try{choice.items=Relay.Prioritize(RunningTasks.Chats(i));}
+        try{choice.items=Relay.Prioritize(RunningTasks.Chats(i));choice.idle=RunningTasks.CanReceive(i);}
         catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException){
             choice.error=ex.Message;choice.items=new List<Relay.Chat>();
         }
@@ -242,16 +268,19 @@ sealed class RelayWindow : Window {
         folder.Text=c.dir;folder.ToolTip=c.dir;
         chats.ToolTip=c.Name+"\n"+c.dir;
         try{
-            var next=await Task.Run(()=>Relay.Preview(c));
+            var job=monitor?.For(c.profile);
+            var next=await Task.Run(()=>job?.Id==c.id && c.idle?Relay.Extract(c,true):Relay.Preview(c));
             if(ticket!=version || closed)return;
-            draft=next;SetText(draft.text);
-            if(!c.idle){action=c.State;Info("请先停止原任务，再刷新。",true);}
+            draft=next;SetText(draft.text);edited=false;
+            if(job?.Id==c.id)Info(job.status);
+            else if(!c.idle){action=c.State;Info(AutoRelay.Running(c)?"可开启自动接力，或先停止原任务再手动接力。":"请等待排队完成或刷新状态。");}
             else toast.Visibility=Visibility.Collapsed;
         }catch(Exception e){if(ticket==version){action="无法预览";Info(e.Message,true);}}
         finally{if(ticket==version)Controls();}
     }
     async void Transfer(bool clipboard){
         if(!ready || !(chats.SelectedItem is Relay.Chat c))return;
+        if(!Relay.Sending.Wait(0)){Info("其他接力正在进行，请稍后再试。",true);return;}
         int dest=dial.active;
         sending=true;Controls();Info("正在核对会话、目录和接手额度…");
         try{
@@ -259,6 +288,8 @@ sealed class RelayWindow : Window {
             var focus=clipboard?null:shortcut;
             var snapshot=draft;
             void Validate(){
+                if(monitor?.Reserved(dest)==true || monitor?.For(c.profile)?.Id==c.id)
+                    throw new IOException("账号正在自动接力，请先核对。");
                 if(focus!=null && !focus.StillCurrent(c))throw new IOException("原会话已切换，请重新按 F3 + F4。");
                 Relay.Validate(c,snapshot,dest);
             }
@@ -271,49 +302,115 @@ sealed class RelayWindow : Window {
             }else{
                 Info("正在打开 "+Profiles.Names[dest]+"…");
                 Action confirm=focus==null?null:(Action)Validate;
-                bool invoked=await Task.Run(()=>Relay.Open(dest,c.dir,prompt,confirm));
+                bool invoked=await Task.Run(()=>Relay.Open(dest,c.dir,prompt,confirm,Validate));
                 requested=true;
                 if(invoked){sending=false;Close();return;}
                 Info("请在"+Profiles.Names[dest]+" 核对后发送。未预填可点复制。");
             }
         }catch(Exception e){Info(e.Message,true);}
-        finally{sending=false;Controls();}
+        finally{Relay.Sending.Release();sending=false;Controls();}
     }
 }
 
 sealed class RelayMonitor {
     readonly DispatcherTimer timer=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMinutes(1)};
+    readonly DispatcherTimer auto=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromSeconds(5)};
     readonly int[] previous=Enumerable.Repeat(-1,Profiles.Count).ToArray();
+    readonly bool[] warned=new bool[Profiles.Count];
     readonly Action<string> notice;
+    readonly AutoRelay[] jobs=new AutoRelay[Profiles.Count];
+    readonly bool[] active=new bool[Profiles.Count];
+    readonly RelayDesktop desktop;
+    internal event Action Changed;
+    internal AutoRelay For(int profile)=>System.Threading.Volatile.Read(ref jobs[profile]);
+    internal bool Reserved(int i)=>For(i)!=null || jobs.Any(j=>j?.destination==i);
     bool busy;
     internal RelayMonitor(Action<string> notify){
         notice=notify;
+        // The automatic dispatcher already holds Relay.Sending. Exclude
+        // other source jobs, but don't reject its own reserved destination.
+        desktop=new RelayDesktop(Relay.Folder,i=>For(i)!=null);
+        for(int i=0;i<jobs.Length;i++){
+            try{jobs[i]=AutoRelay.Restore(i,desktop);}
+            catch(Exception){notice(Profiles.Names[i]+" 的挂起记录不可用，未自动接力。");}
+        }
+        auto.Tick+=(s,e)=>RunJobs();
+        RunJobs();
         timer.Tick+=(s,e)=>Update();
         timer.Start();
         Update();
     }
-    internal void Stop()=>timer.Stop();
+    internal bool Arm(Relay.Chat c){
+        if(Reserved(c.profile) || c.profile>=Profiles.EnabledCount || c.profile==Profiles.LoginTarget){
+            notice("该账号已有接力或正在登录，请先查看托盘。");return false;
+        }
+        var job=new AutoRelay(c,desktop);
+        jobs[c.profile]=job;
+        notice(Profiles.Names[c.profile]+" "+job.status+"。可在托盘取消。");
+        Changed?.Invoke();
+        RunJobs();
+        return true;
+    }
+    internal void Cancel(AutoRelay job){
+        if(For(job.Profile)!=job)return;
+        try{job.Cancel();}
+        catch(Exception){notice("无法移除挂起记录，请检查文件权限。");return;}
+        jobs[job.Profile]=null;
+        Changed?.Invoke();
+        notice(Profiles.Names[job.Profile]+" 已取消自动接力。已停止的任务不会自动恢复。");
+    }
+    internal void Stop(){
+        timer.Stop();auto.Stop();
+        foreach(var job in jobs)job?.Cancel(true);
+    }
+    void RunJobs(){
+        if(!jobs.Any(j=>j!=null)){auto.Stop();return;}
+        if(!auto.IsEnabled)auto.Start();
+        foreach(var job in jobs)if(job!=null && !active[job.Profile])Run(job);
+    }
+    async void Run(AutoRelay job){
+        int i=job.Profile;
+        active[i]=true;
+        string before=job.status;
+        try{await Task.Run(job.Step);}
+        catch(Exception){/* Keep the pending ticket on transient failures. */}
+        finally{active[i]=false;}
+        if(!auto.IsEnabled || For(i)!=job)return;
+        if(job.done)jobs[i]=null;
+        if(job.done || before!=job.status){
+            notice(Profiles.Names[i]+" · "+job.status);
+            Changed?.Invoke();
+        }
+    }
     async void Update(){
         if(busy)return;
         busy=true;
         try{
             var alerts=await Task.Run(()=>{
                 var names=new List<string>();
+                var low=new List<string>();
                 try{Relay.Cleanup();}catch(IOException){}catch(UnauthorizedAccessException){}
                 foreach(int i in Profiles.Processes().Values.Distinct()){
                     if(i>=Profiles.EnabledCount)continue;
                     try{
-                        var left=Relay.Left(Quota.Read(Profiles.Homes[i]));
+                        var quota=Quota.Read(Profiles.Homes[i]);
+                        var left=Relay.Left(quota);
                         if(left==null)continue;
                         int level=left==0?0:left<=1?1:left<=5?5:left<=10?10:100;
-                        if(level<=1 && previous[i]>level)names.Add(Profiles.Names[i]);
+                        bool near=AutoRelay.Low(quota);
+                        if(For(i)==null){
+                            if(near && !warned[i] && RunningTasks.Chats(i).Any(AutoRelay.Running))low.Add(Profiles.Names[i]);
+                            else if(level<=1 && previous[i]>level)names.Add(Profiles.Names[i]);
+                        }
+                        warned[i]=near;
                         previous[i]=level;
-                        Relay.Prepare(i,left);
+                        if(For(i)==null)Relay.Prepare(i,left);
                     }catch(Exception){/* One busy profile must not stop the other profiles. */}
                 }
-                return names;
+                return low.Count>0?string.Join("、",low)+" 五小时额度剩余不超过 5%，在任务窗口按 F3 + F4 可自动接力。":
+                    names.Count>0?string.Join("、",names)+" 额度不足，按 F3 + F4 接力。":null;
             });
-            if(timer.IsEnabled && alerts.Count>0)notice(string.Join("、",alerts)+" 额度不足，按 F3 + F4 接力。");
+            if(timer.IsEnabled && alerts!=null)notice(alerts);
         }catch(Exception){/* Retry on the next tick. */}
         finally{busy=false;}
     }

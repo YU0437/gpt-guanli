@@ -17,7 +17,7 @@ try {
     $sources = @(
         'Launcher.cs','BrowserLogin.cs','Profiles.cs','Face.cs','Wheel.cs','Options.cs','RunningTasks.cs',
         'WindowFocus.cs','Regression.cs','MemoryCare.cs','ProfileExit.cs',
-        'Relay.cs','RelayFocus.cs','RelayWindow.cs'
+        'Relay.cs','RelayFocus.cs','RelayWindow.cs','AutoRelay.cs','RelayAccount.cs'
     )
     $flags = @(
         '/nologo','/noconfig','/nostdlib+','/optimize+','/debug-','/deterministic+',
@@ -29,7 +29,7 @@ try {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('GPTWheel-' + [guid]::NewGuid().ToString('N'))
     $bundle = Join-Path $work 'GPTWheel'
     [void][IO.Directory]::CreateDirectory($bundle)
-    & dotnet $compiler @flags @refs /target:exe "/out:$work\Check.exe" @sources 'tests\ExitChecks.cs'
+    & dotnet $compiler @flags @refs /target:exe "/out:$work\Check.exe" @sources 'tests\ExitChecks.cs' 'tests\RelayChecks.cs'
     if ($LASTEXITCODE) { throw 'Check build failed' }
     & "$work\Check.exe" --check
     if ($LASTEXITCODE) { throw 'Regression checks failed' }

@@ -120,6 +120,88 @@ static partial class RunningTasks {
             }
         });
     }
+    // Relay must not take a slot from a queued follow-up. Newer clients keep
+    // this queue separately from the projected turn history.
+    internal static bool Queued(string home,Relay.Chat chat=null){
+        string path=Path.Combine(home,"queue_1.sqlite");
+        try{File.GetAttributes(path);}catch(FileNotFoundException){return false;}
+        bool queued=false;
+        Read(path,"SELECT 1 FROM queued_items"+(chat==null?"":" WHERE thread_id IN (?1,?2)")+" LIMIT 1",row=>{
+            if(chat!=null && (sqlite3_bind_text(row,1,Utf(chat.id),-1,new IntPtr(-1))!=0 ||
+                sqlite3_bind_text(row,2,Utf(StreamId(chat.id,chat.path)),-1,new IntPtr(-1))!=0))
+                throw new IOException("无法核实排队消息。");
+            queued=Row(row);
+        });
+        return queued;
+    }
+    internal static bool Terminal(string state)=>state=="completed" || state=="failed" ||
+        state=="interrupted" || state=="cancelled";
+    internal static bool IdleForRelay(string home){
+        // Verify projections even when a thread was filtered out of the local
+        // chat picker (e.g. an unavailable working directory or remote path).
+        var threads=new List<Receipt>();
+        Read(Path.Combine(home,"state_5.sqlite"),
+            @"SELECT id,rollout_path FROM threads WHERE archived=0 AND
+              (thread_source='user' OR thread_source IS NULL) AND agent_role IS NULL",row=>{
+            while(Row(row)){
+                string id=Field(row,0);
+                if(string.IsNullOrEmpty(id))throw new IOException("无法识别接手会话。");
+                threads.Add(new Receipt{id=id,stream=StreamId(id,Field(row,1))});
+            }
+        });
+        if(Queued(home))return false;
+        string history=Path.Combine(home,"thread_history_1.sqlite");
+        if(threads.Count==0){
+            try{File.GetAttributes(history);}
+            catch(FileNotFoundException){
+                bool empty=false;
+                Read(Path.Combine(home,"state_5.sqlite"),"SELECT 1 FROM threads LIMIT 1",row=>empty=!Row(row));
+                return empty && !File.Exists(history) && !Queued(home);
+            }
+        }
+        bool idle=true;
+        // Include child tasks, background work and streams outside the sidebar.
+        // A superseded stale record is harmless. The newest one must have ended.
+        Read(history,@"SELECT 1 FROM thread_turns t
+            WHERE (t.completed_at IS NULL OR t.status IS NULL OR
+                t.status NOT IN ('completed','failed','interrupted','cancelled'))
+              AND NOT EXISTS (SELECT 1 FROM thread_turns n WHERE n.thread_id=t.thread_id
+                  AND n.rollout_ordinal>t.rollout_ordinal) LIMIT 1",row=>idle=!Row(row));
+        if(!idle)return false;
+        Read(history,Turns,row=>{
+            bool? Known(string key){
+                if(sqlite3_reset(row)!=0 || sqlite3_bind_text(row,1,Utf(key),-1,new IntPtr(-1))!=0)
+                    throw new IOException("无法核实接手会话。");
+                if(!Row(row))return null;
+                return Terminal(Field(row,1)) && sqlite3_column_type(row,3)!=5;
+            }
+            foreach(var t in threads){
+                var projected=Known(t.stream);
+                if(!projected.HasValue && t.stream!=t.id)projected=Known(t.id);
+                if(projected!=true){idle=false;break;}
+            }
+        });
+        return idle && !Queued(home);
+    }
+    // Every handoff has a new random filename. A matching first message in
+    // the intended project is stronger evidence of delivery than Invoke().
+    internal static bool Received(string home,string dir,string prompt){
+        bool found=false;
+        Read(Path.Combine(home,"state_5.sqlite"),
+            "SELECT cwd FROM threads WHERE first_user_message=?1 AND archived=0 AND agent_role IS NULL LIMIT 2",row=>{
+            if(sqlite3_bind_text(row,1,Utf(prompt),-1,new IntPtr(-1))!=0)throw new IOException("无法核实接力结果。");
+            if(Row(row)){
+                string local=Relay.Local(Field(row,0));
+                found=local!=null && Relay.SameDirectory(local,dir) && !Row(row);
+            }
+        });
+        return found;
+    }
+    internal static bool CanReceive(int i){
+        if(i<0 || i>=Profiles.EnabledCount || i==Profiles.LoginTarget)return false;
+        try{return IdleForRelay(Profiles.Homes[i]);}
+        catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException){return false;}
+    }
     // Busy also covers queued work and missing projections. Manual exit only
     // blocks live turns. Query all streams, including work outside the sidebar.
     internal static bool IdleForExit(string home,long since){

@@ -10,12 +10,14 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 static partial class RunningTasks {
-    internal static List<Relay.Chat> Chats(int profile){
+    internal static List<Relay.Chat> Chats(int profile,string thread=null){
         string home=Profiles.Homes[profile];
         var list=new List<Relay.Chat>();
         Read(Path.Combine(home,"state_5.sqlite"),@"SELECT id,rollout_path,cwd,title,updated_at FROM threads
-            WHERE archived=0 AND (thread_source='user' OR thread_source IS NULL) AND agent_role IS NULL
-            ORDER BY updated_at DESC",row=>{
+            WHERE archived=0 AND (thread_source='user' OR thread_source IS NULL) AND agent_role IS NULL"+
+            (thread==null?"":" AND id=?1")+" ORDER BY updated_at DESC",row=>{
+            if(thread!=null && sqlite3_bind_text(row,1,Utf(thread),-1,new IntPtr(-1))!=0)
+                throw new IOException("无法核实原会话。");
             while(Row(row)){
                 var path=Relay.Local(Field(row,1));
                 var dir=Relay.Local(Field(row,2));
@@ -38,8 +40,7 @@ static partial class RunningTasks {
                     if(!Row(row))continue;
                     c.turn=Field(row,0);
                     c.status=Field(row,1);
-                    c.idle=sqlite3_column_type(row,3)!=5 &&
-                        (c.status=="completed" || c.status=="failed" || c.status=="interrupted" || c.status=="cancelled");
+                    c.idle=sqlite3_column_type(row,3)!=5 && Terminal(c.status);
                     break;
                 }
             }
@@ -91,7 +92,9 @@ static class Relay {
         return text.Length<=limit?text:text.Substring(0,limit-1)+"…";
     }
     static string Clean(string text){
-        text=Regex.Replace(text,@"(?i)\b(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{15,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b","[已遮盖]");
+        text=Regex.Replace(text,@"(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\z)","[私钥已遮盖]");
+        text=Regex.Replace(text,@"(?i)\b(sk-[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b","[已遮盖]");
+        text=Regex.Replace(text,@"(?i)(https?://)[^/\s@]+:[^/\s@]+@","$1[已遮盖]@");
         return Regex.Replace(text,@"(?im)(?:bearer\s+|(?:password|passwd|api[_-]?key|secret|token|cookie|authorization|密码|密钥)[""']?\s*[:=：]\s*).*$","[敏感字段已遮盖]");
     }
     internal sealed class Draft {
@@ -108,16 +111,18 @@ static class Relay {
         readonly JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=1024*1024};
         readonly Queue<string> recent=new Queue<string>();
         readonly Queue<string> requests=new Queue<string>();
+        readonly Queue<string> progress=new Queue<string>(),checks=new Queue<string>();
         readonly HashSet<string> files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string initial,last;
         int skipped,attachments;
         static string Get(Dictionary<string,object> obj,string key)=>obj.TryGetValue(key,out var v)?v as string:null;
         static Dictionary<string,object> Child(Dictionary<string,object> obj,string key)=>
             obj.TryGetValue(key,out var v)?v as Dictionary<string,object>:null;
-        void Add(string line){
-            recent.Enqueue(line);
-            if(recent.Count>24)recent.Dequeue();
+        static void Keep(Queue<string> list,string line,int count){
+            list.Enqueue(line);
+            if(list.Count>count)list.Dequeue();
         }
+        void Add(string line)=>Keep(recent,line,24);
         void Message(bool user,string value){
             if(string.IsNullOrWhiteSpace(value))return;
             value=Clean(value.Trim());
@@ -129,7 +134,10 @@ static class Relay {
                 }
                 last=value.Length>4500?value.Substring(0,3000)+"\n…（略）…\n"+value.Substring(value.Length-1400):value;
                 Add("用户 · "+TrimText(value,350));
-            }else Add("助手 · "+TrimText(value,850));
+            }else{
+                Keep(progress,TrimText(value,850),4);
+                Add("助手 · "+progress.Last());
+            }
         }
         internal void Line(string line){
             if(!line.Contains("\"event_msg\"") ||
@@ -164,9 +172,15 @@ static class Relay {
                 var changes=Child(item,"changes");
                 if(changes!=null)foreach(var name in changes.Keys.Take(40))if(files.Count<60)files.Add(TrimText(name,240));
             }else if(type=="CommandExecution" && item.TryGetValue("exit_code",out var code) && code is int exit){
-                var command=Get(item,"command")??"";
-                var test=Regex.Match(command,@"(?i)\b(build\.ps1|npm test|pytest|cargo test|dotnet test|go test|pnpm test|yarn test|tsc|mvn test)\b");
-                if(exit!=0 || test.Success)Add("执行 · "+(test.Success?test.Value:"命令")+" 退出码 "+exit);
+                var command=Get(item,"command");
+                if(command==null && item.TryGetValue("command",out var args) && args is System.Collections.IEnumerable parts)
+                    command=string.Join(" ",parts.OfType<string>());
+                var test=Regex.Match(command??"",@"(?i)\b(build\.ps1|npm test|pytest|cargo test|dotnet test|go test|pnpm test|yarn test|tsc|mvn test)\b");
+                if(exit!=0 || test.Success){
+                    string result=(test.Success?test.Value:"命令")+" 退出码 "+exit;
+                    Keep(checks,result,6);
+                    Add("执行 · "+result);
+                }
             }
         }
         // An image or a tool result can be tens of megabytes on one line.
@@ -188,29 +202,32 @@ static class Relay {
             }
             if(count>0 && !discard)Line(Encoding.UTF8.GetString(line,0,count));
         }
-        internal string Render(Chat chat){
+        internal string Render(Chat chat,bool summary){
             if(last==null)throw new IOException("没有读到可交接的用户消息。请确认会话已保存到本机。");
             var b=new StringBuilder();
             b.AppendLine("# 任务接力").AppendLine("原项目  "+chat.dir).AppendLine("原会话状态  "+chat.State);
+            if(summary)b.AppendLine("\n## 接续说明").AppendLine("五小时额度不足，原任务暂停。请核对项目中已保存的改动和验证结果，从尚未完成的步骤继续。不要覆盖其他改动或重复已完成的操作。");
             b.AppendLine("\n## 最近一次用户要求").AppendLine(last);
             if(requests.Count>0){
                 b.AppendLine("\n## 最初目标与后续调整").AppendLine(initial);
                 foreach(var msg in requests)if(msg!=initial)b.AppendLine("• "+msg);
             }
+            if(summary && progress.Count>0)b.AppendLine("\n## 最近进展（助手记录）").AppendLine(string.Join("\n",progress.Distinct()));
             if(files.Count>0)b.AppendLine("\n## 涉及的文件（以磁盘现状为准）").AppendLine(string.Join("\n",files));
-            b.AppendLine("\n## 最近的对话与执行记录（按时间顺序）").AppendLine(string.Join("\n",recent));
+            if(!summary)b.AppendLine("\n## 最近的对话与执行记录（按时间顺序）").AppendLine(string.Join("\n",recent));
+            else if(checks.Count>0)b.AppendLine("\n## 验证与异常（最近记录）").AppendLine(string.Join("\n",checks));
             if(attachments>0)b.AppendLine("\n原会话有附件或非文本内容，未复制。若完成任务需要，请用户重新提供。");
             if(skipped>0)b.AppendLine("有部分过长或未完整写入的记录未读取。");
             return Clean(b.ToString());
         }
     }
-    internal static Draft Extract(Chat chat){
+    internal static Draft Extract(Chat chat,bool summary=false){
         var f=new FileInfo(chat.path);
         var draft=new Draft{path=chat.path,size=f.Length,modified=f.LastWriteTimeUtc.Ticks,turn=chat.turn};
         var events=new Events();
         using(var stream=new FileStream(chat.path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
             events.Read(stream);
-        draft.text=events.Render(chat);
+        draft.text=events.Render(chat,summary);
         return draft;
     }
 
@@ -233,19 +250,25 @@ static class Relay {
         snapshots[i]=Extract(c);
     }
     internal static void CheckSource(Chat c,Draft draft,IEnumerable<Chat> current){
-        var fresh=current.FirstOrDefault(t=>t.id==c.id);
-        if(fresh==null || !fresh.idle || fresh.dir!=c.dir || !draft.Matches(fresh))
+        var fresh=current.FirstOrDefault(t=>t.id==c.id && t.profile==c.profile);
+        if(fresh==null || !fresh.idle || fresh.status!=c.status || fresh.dir!=c.dir || !draft.Matches(fresh))
             throw new IOException("原会话仍在运行或内容有变化，请刷新后再接力。");
         if(!Directory.Exists(c.dir))throw new IOException("原工作目录已不存在，无法接力。");
     }
-    internal static void Validate(Chat c,Draft draft,int target){
+    internal static bool SameDirectory(string a,string b)=>string.Equals(a.TrimEnd('\\'),b.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);
+    internal static void Validate(Chat c,Draft draft,int target,Quota verified=null,IEnumerable<int> running=null){
         if(target<0 || target>=Profiles.EnabledCount || target==c.profile)throw new IOException("请选择其他接手账号。");
-        if(!(Left(Quota.Read(Profiles.Homes[target]))>0))throw new IOException("接手账号没有可确认的可用额度，请刷新。");
-        CheckSource(c,draft,RunningTasks.Chats(c.profile));
-        foreach(int i in Profiles.Processes().Values.Concat(new[]{c.profile,target}).Distinct()){
-            if(RunningTasks.Chats(i).Any(t=>!t.idle && string.Equals(t.dir.TrimEnd('\\'),c.dir.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase)))
+        var quota=Quota.Read(Profiles.Homes[target],true);
+        if(verified==null ? !(Left(quota)>0) : !AutoRelay.Available(verified) ||
+            (quota!=null && quota.stamp>=verified.stamp && !AutoRelay.Available(quota)))
+            throw new IOException("接手账号没有可确认的可用额度，请刷新。");
+        foreach(int i in (running??Profiles.Processes().Values).Concat(new[]{c.profile}).Distinct().Where(i=>i!=target)){
+            if(RunningTasks.Chats(i).Any(t=>SameDirectory(t.dir,c.dir) && (!t.idle || RunningTasks.Queued(Profiles.Homes[i],t))))
                 throw new IOException(Profiles.Names[i]+" 在同一目录有任务运行、排队或状态不明，请先核实。");
         }
+        CheckSource(c,draft,RunningTasks.Chats(c.profile,c.id));
+        if(RunningTasks.Queued(Profiles.Homes[c.profile],c))throw new IOException("原会话有排队消息。");
+        if(!RunningTasks.CanReceive(target))throw new IOException("接手账号正在运行、排队或状态不明，请稍后再试。");
     }
     internal static readonly string Folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"GPTWheel","Relay");
     internal static void Cleanup(){
@@ -255,19 +278,22 @@ static class Relay {
                 File.GetLastWriteTimeUtc(path)<DateTime.UtcNow.AddDays(-7))File.Delete(path);
         }
     }
-    internal static string Save(string text){
-        Directory.CreateDirectory(Folder);
-        string path=Path.Combine(Folder,"relay-"+Guid.NewGuid().ToString("N")+".md");
+    internal static string Save(string text,string folder=null){
+        folder=folder??Folder;
+        Directory.CreateDirectory(folder);
+        string path=Path.Combine(folder,"relay-"+Guid.NewGuid().ToString("N")+".md");
         using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
         using(var w=new StreamWriter(f,new UTF8Encoding(true)))w.Write(text);
         return path;
     }
     internal static string Prompt(string path,string dir)=>"继续这个任务 「"+dir+"」「"+path+"」。";
     internal static string Link(string dir,string prompt)=>"codex://new?path="+Uri.EscapeDataString(dir)+"&prompt="+Uri.EscapeDataString(prompt);
+    internal static readonly System.Threading.SemaphoreSlim Sending=new System.Threading.SemaphoreSlim(1,1);
     // Route to the selected Electron instance, never the system-wide URL handler.
-    internal static async Task<bool> Open(int target,string dir,string prompt,Action confirm){
+    internal static async Task<bool> Open(int target,string dir,string prompt,Action confirm,Action beforeOpen,int source=-1){
         var map=await Profiles.ProcessesAsync(target,true).ConfigureAwait(false);
         if(!map.ContainsValue(target)){
+            if(!RunningTasks.CanReceive(target))throw new IOException("接手账号已不空闲。");
             Profiles.Launch(target);
             for(int attempt=0;attempt<24;attempt++){
                 await Task.Delay(500).ConfigureAwait(false);
@@ -275,9 +301,10 @@ static class Relay {
                 if(Profiles.Windows(map)[target]!=IntPtr.Zero)break;
             }
         }
-        var hwnd=Profiles.Windows(map)[target];
+        int windows=0;
+        var hwnd=Profiles.Windows(map,(w,i)=>{if(i==target)windows++;})[target];
         Native.GetWindowThreadProcessId(hwnd,out int pid);
-        if(hwnd==IntPtr.Zero || !map.Live(pid) || map[pid]!=target || map.Values.Count(i=>i==target)!=1)
+        if(hwnd==IntPtr.Zero || windows!=1 || !map.Live(pid) || map[pid]!=target || map.Values.Count(i=>i==target)!=1)
             throw new IOException("无法确认接手窗口，请使用下方的手动接力。");
         string exe,cmd;
         using(var p=new ManagementObject("Win32_Process.Handle='"+pid+"'")){
@@ -294,11 +321,22 @@ static class Relay {
             info.Arguments="--user-data-dir=\""+data+"\" ";
         }
         info.Arguments+="\""+Link(dir,prompt)+"\"";
-        if(Native.IsIconic(hwnd))Native.ShowWindowAsync(hwnd,9);
-        Native.SetForegroundWindow(hwnd);
+        void CheckWindow(){
+            if(!map.Live(pid) || !WindowHealth.SameWindow(hwnd,pid) || !WindowHealth.IsWindowEnabled(hwnd))
+                throw new IOException("接手窗口已变化或有弹窗。");
+        }
+        CheckWindow();
+        beforeOpen();
+        CheckWindow();
+        // A monitored turn can finish while the user is in another app.
+        // Do not force that app to lose focus. The client may still activate
+        // its own window when handling the link.
+        bool activate=source<0 || Profiles.DisplayedIndex(Native.GetForegroundWindow(),map)==source;
+        if(Native.IsIconic(hwnd))Native.ShowWindowAsync(hwnd,activate?9:4);
+        if(activate)Native.SetForegroundWindow(hwnd);
         using(var launched=Process.Start(info)){}
         if(confirm==null)return false;
-        try{return await RelaySend.TrySend(hwnd,pid,map,target,prompt,confirm).ConfigureAwait(false);}
+        try{return await RelaySend.TrySend(hwnd,pid,map,target,prompt,confirm,source>=0).ConfigureAwait(false);}
         catch(Exception){return false;} // The draft may still be open. Never retry a send.
     }
 }

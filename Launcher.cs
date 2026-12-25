@@ -73,6 +73,9 @@ static partial class Profiles {
     // Use only the client bundled with the Store app. Codex handles OAuth and storage.
     internal static ProcessStartInfo LoginInfo(int i,string desktop,bool status){
         if(i<=0 || i>=Count)throw new ArgumentOutOfRangeException(nameof(i));
+        return ServerInfo(i,desktop,status);
+    }
+    internal static ProcessStartInfo ServerInfo(int i,string desktop,bool status=false){
         var info=ClientInfo(i,Path.Combine(Path.GetDirectoryName(desktop),"resources","codex.exe"));
         info.Arguments=status?"login status":"app-server --stdio";
         if(!status){

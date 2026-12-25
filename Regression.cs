@@ -6,6 +6,7 @@ using Result=WheelKeys.PairState.Result;
 static partial class Regression {
     // Only the console check build includes the SQLite fixture writer.
     static partial void ExitDatabase();
+    static partial void AutoRelayChecks();
     internal static void Check(){
         Pair();
         Badges();
@@ -18,6 +19,7 @@ static partial class Regression {
         QuotaUpdates();
         QuotaReset();
         CheckRelay();
+        AutoRelayChecks();
         Console.WriteLine("Passed: F1/F2, F3/F4, rollover, modifiers, 10816 hit points, quota append/truncate/archive.");
     }
     static void CheckRelay(){

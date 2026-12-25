@@ -138,7 +138,7 @@ sealed class Face : FrameworkElement {
         }
         LayoutSectors(angle,narrow,wide);
     }
-    internal string relayAction;
+    internal string relayAction,relayHint;
     internal void RelayTargets(Quota[] data,int[] targets){
         quotas=data;order=targets;compactMask=weeklyMask=0;
         hover=-1;active=order.Length>0?order[0]:-1;
@@ -783,6 +783,10 @@ sealed class Face : FrameworkElement {
         if(order.Length==0 && relayAction==null){
             Text(d,"所有账号额度已用尽",C,C-106,15,Primary,true);
             Text(d,"额度恢复后会自动显示",C,C+104,12,Muted);
+        }
+        if(order.Length==0 && relayHint!=null){
+            Text(d,"暂无可接手的空闲账号",C,C-106,15,Primary,true);
+            Text(d,relayHint,C,C+104,12,Muted);
         }
         for(int n=6;n>0;n--)d.DrawEllipse(Paint("#11223B",.022),null,new Point(C,C+2),60+n,60+n);
         int hidden=HiddenLive;
