@@ -60,6 +60,10 @@ class Wheel : Window {
         menu.Items.Add(logins);
     }
     bool ChangeNumbered(int n){
+        if(RelayWorker.ProfilesInUse().Any(i=>i>n)){
+            Notice("请等接手任务结束后再隐藏该编号。");
+            return false;
+        }
         if(Profiles.LoginTarget>n){
             Notice("请先完成或取消"+Profiles.Names[Profiles.LoginTarget]+" 的网页登录。");
             return false;
@@ -114,14 +118,26 @@ class Wheel : Window {
         menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
         AddProfileMenus(menu,ChangeNumbered,i=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
         menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
-        var pending=new Forms.ToolStripMenuItem("自动接力");
+        var enabled=new Forms.ToolStripMenuItem("自动检测并接力 · 5% · 原模型");
+        enabled.Click+=(s,e)=>monitor.SetEnabled(!monitor.Enabled);
+        menu.Items.Add(enabled);
+        var pending=new Forms.ToolStripMenuItem("接力中的任务");
         menu.Items.Add(pending);
         menu.Opening+=(s,e)=>{
             pending.DropDownItems.Clear();
-            for(int i=0;i<Profiles.Count;i++){
-                var job=monitor.For(i);
-                if(job==null)continue;
-                pending.DropDownItems.Add(Profiles.Names[i]+" · "+job.status+"    取消",null,(o,a)=>monitor.Cancel(job));
+            enabled.Checked=monitor.Enabled;
+            foreach(var job in monitor.Jobs){
+                string project=Relay.TrimText(job.Label,24).Replace("&","&&");
+                pending.DropDownItems.Add(Profiles.Names[job.Profile]+" · "+project+" · "+job.status+"    取消本轮",null,(o,a)=>monitor.Cancel(job));
+            }
+            foreach(var worker in RelayWorker.Active()){
+                var item=new Forms.ToolStripMenuItem(Profiles.Names[worker.profile]+" · "+worker.model.Display);
+                item.DropDownItems.Add("查看接手会话",null,async(o,a)=>await worker.View());
+                item.DropDownItems.Add("停止接手任务",null,(o,a)=>{
+                    try{worker.Interrupt();}
+                    catch(Exception){Notice("请核对接手会话，未能确认停止。");}
+                });
+                pending.DropDownItems.Add(item);
             }
             pending.Visible=pending.DropDownItems.Count>0;
         };
@@ -167,6 +183,11 @@ class Wheel : Window {
             Text="GPT 轮盘 · "+Combo,ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Dispatcher.BeginInvoke(new Action(()=>Open(false)));};
         monitor=new RelayMonitor(Notice);
+        Closing+=(s,e)=>{
+            if(RelayWorker.Active().Length==0 && Relay.Sending.CurrentCount>0)return;
+            e.Cancel=true;
+            Notice("接力任务仍在运行。请先在托盘查看或停止接手任务，再退出轮盘。");
+        };
         Closed+=(s,e)=>{monitor.Stop();login?.Cancel();release.Stop();badgeTimer.Stop();memory.Dispose();focus.Dispose();keys.Dispose();tray.Visible=false;tray.Dispose();menu.Dispose();Application.Current.Shutdown();};
         MouseMove+=(s,e)=>HoverAt(e.GetPosition(face));
         MouseLeave+=(s,e)=>Hover(-1);
@@ -204,6 +225,7 @@ class Wheel : Window {
     void Notice(string text)=>tray.ShowBalloonTip(3500,"GPT 轮盘",text,Forms.ToolTipIcon.Info);
     BrowserLogin login;
     async void SignIn(int i,bool fromWheel=false){
+        if(monitor.Reserved(i) && !fromWheel){Notice("该账号正在接力，请稍后再登录。");return;}
         string title=Profiles.Names[i]+" · 网页登录";
         if(Profiles.LoginTarget>=0){
             if(login!=null && login.IsVisible){login.WindowState=WindowState.Normal;login.Activate();}
@@ -264,7 +286,7 @@ class Wheel : Window {
         if(request!=relayRequest)return;
         relayOpening=false;
         if(foreground!=Native.GetForegroundWindow())return;
-        if(AutoRelay.Running(task) && !monitor.Reserved(task.profile) && monitor.Arm(task))return;
+        if(!monitor.Enabled && AutoRelay.Running(task) && !monitor.Reserved(task.profile) && monitor.Arm(task))return;
         ShowRelay(current?.profile??-1,current);
     }
     void ShowRelay(int i,RelayFocus current=null){

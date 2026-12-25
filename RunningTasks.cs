@@ -185,20 +185,23 @@ static partial class RunningTasks {
     }
     // Every handoff has a new random filename. A matching first message in
     // the intended project is stronger evidence of delivery than Invoke().
-    internal static bool Received(string home,string dir,string prompt){
+    internal static bool Received(string home,string dir,string prompt,string thread=null,RelayModel model=null){
         bool found=false;
         Read(Path.Combine(home,"state_5.sqlite"),
-            "SELECT cwd FROM threads WHERE first_user_message=?1 AND archived=0 AND agent_role IS NULL LIMIT 2",row=>{
+            "SELECT cwd"+(model==null?"":",id,model_provider,model,reasoning_effort")+
+            " FROM threads WHERE first_user_message=?1 AND archived=0 AND agent_role IS NULL LIMIT 2",row=>{
             if(sqlite3_bind_text(row,1,Utf(prompt),-1,new IntPtr(-1))!=0)throw new IOException("无法核实接力结果。");
             if(Row(row)){
                 string local=Relay.Local(Field(row,0));
-                found=local!=null && Relay.SameDirectory(local,dir) && !Row(row);
+                found=local!=null && Relay.SameDirectory(local,dir) &&
+                    (model==null || (thread==Field(row,1) && Field(row,2)=="openai" && Field(row,3)==model.id &&
+                    (model.effort==null || Field(row,4)==model.effort))) && !Row(row);
             }
         });
         return found;
     }
     internal static bool CanReceive(int i){
-        if(i<0 || i>=Profiles.EnabledCount || i==Profiles.LoginTarget)return false;
+        if(i<0 || i>=Profiles.EnabledCount || i==Profiles.LoginTarget || RelayWorker.Busy(i))return false;
         try{return IdleForRelay(Profiles.Homes[i]);}
         catch(Exception ex) when(ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException){return false;}
     }

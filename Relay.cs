@@ -40,6 +40,8 @@ static partial class RunningTasks {
                     if(!Row(row))continue;
                     c.turn=Field(row,0);
                     c.status=Field(row,1);
+                    c.started=sqlite3_column_int64(row,2);
+                    c.ended=sqlite3_column_int64(row,3);
                     c.idle=sqlite3_column_type(row,3)!=5 && Terminal(c.status);
                     break;
                 }
@@ -53,7 +55,7 @@ static class Relay {
     internal sealed class Chat {
         internal int profile;
         internal string id,path,dir,title,status,turn;
-        internal long updated;
+        internal long updated,started,ended;
         internal bool idle;
         public string Project=>Path.GetFileName((dir??"").TrimEnd('\\'));
         public string Name=>string.IsNullOrWhiteSpace(title)?Project:title;
@@ -100,6 +102,8 @@ static class Relay {
     internal sealed class Draft {
         internal string text,turn,path;
         internal long size,modified;
+        internal RelayModel model;
+        internal bool quotaFailure,terminalRecorded,localDesktop;
         internal bool Matches(Chat c){
             var f=new FileInfo(c.path);
             return path==c.path && turn==c.turn && f.Exists && size==f.Length && modified==f.LastWriteTimeUtc.Ticks;
@@ -113,7 +117,12 @@ static class Relay {
         readonly Queue<string> requests=new Queue<string>();
         readonly Queue<string> progress=new Queue<string>(),checks=new Queue<string>();
         readonly HashSet<string> files=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string initial,last;
+        readonly string turn;
+        string initial,last,provider,origin;
+        internal RelayModel model;
+        internal bool quotaFailure,terminalRecorded;
+        internal bool LocalDesktop=>origin=="Codex Desktop" || origin=="gptwheel";
+        internal Events(string turn){this.turn=turn;}
         int skipped,attachments;
         static string Get(Dictionary<string,object> obj,string key)=>obj.TryGetValue(key,out var v)?v as string:null;
         static Dictionary<string,object> Child(Dictionary<string,object> obj,string key)=>
@@ -140,18 +149,42 @@ static class Relay {
             }
         }
         internal void Line(string line){
-            if(!line.Contains("\"event_msg\"") ||
+            bool context=line.Contains("\"turn_context\"") || line.Contains("\"session_meta\"");
+            if(!context && (!line.Contains("\"event_msg\"") ||
                 !(line.Contains("\"UserMessage\"") || line.Contains("\"AgentMessage\"") ||
                   line.Contains("\"FileChange\"") || line.Contains("\"CommandExecution\"") ||
                   line.Contains("\"user_message\"") || line.Contains("\"agent_message\"") ||
-                  line.Contains("\"error\"") || line.Contains("\"turn_aborted\"")))return;
+                  line.Contains("\"task_complete\"") || line.Contains("\"error\"") || line.Contains("\"turn_aborted\""))))return;
             Dictionary<string,object> root;
             try{root=json.Deserialize<Dictionary<string,object>>(line);}
             catch(Exception e) when(e is ArgumentException || e is InvalidOperationException){skipped++;return;}
-            if(root==null || Get(root,"type")!="event_msg")return;
+            if(root==null)return;
             var p=Child(root,"payload");
             if(p==null)return;
+            string record=Get(root,"type");
+            if(record=="session_meta"){
+                provider=Get(p,"model_provider");
+                origin=Get(p,"originator");
+                return;
+            }
+            if(record=="turn_context"){
+                // The sidebar default and earlier turns can both be different.
+                // A later context for this same turn supersedes the first one.
+                if(!string.IsNullOrEmpty(turn) && Get(p,"turn_id")==turn){
+                    var sandbox=Child(p,"sandbox_policy");
+                    model=RelayModel.Parse(provider,Get(p,"model"),Get(p,"effort"),
+                        sandbox==null?null:Get(sandbox,"type"));
+                }
+                return;
+            }
+            if(record!="event_msg")return;
             string type=Get(p,"type");
+            if(type=="task_complete" && Get(p,"turn_id")==turn){
+                terminalRecorded=true;
+                var failure=Child(p,"error");
+                quotaFailure=failure!=null && Get(failure,"codex_error_info")=="usage_limit_exceeded";
+                return;
+            }
             if(type=="user_message" || type=="agent_message"){Message(type=="user_message",Get(p,"message"));return;}
             if(type=="error" || type=="turn_aborted"){Add("执行 · "+(type=="error"?"原任务报错，请核实中断位置":"原任务已中断"));return;}
             if(type!="item_completed")return;
@@ -224,10 +257,14 @@ static class Relay {
     internal static Draft Extract(Chat chat,bool summary=false){
         var f=new FileInfo(chat.path);
         var draft=new Draft{path=chat.path,size=f.Length,modified=f.LastWriteTimeUtc.Ticks,turn=chat.turn};
-        var events=new Events();
+        var events=new Events(chat.turn);
         using(var stream=new FileStream(chat.path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
             events.Read(stream);
         draft.text=events.Render(chat,summary);
+        draft.model=events.model;
+        draft.localDesktop=events.LocalDesktop;
+        draft.quotaFailure=events.quotaFailure;
+        draft.terminalRecorded=events.terminalRecorded;
         return draft;
     }
 
@@ -262,7 +299,7 @@ static class Relay {
         if(verified==null ? !(Left(quota)>0) : !AutoRelay.Available(verified) ||
             (quota!=null && quota.stamp>=verified.stamp && !AutoRelay.Available(quota)))
             throw new IOException("接手账号没有可确认的可用额度，请刷新。");
-        foreach(int i in (running??Profiles.Processes().Values).Concat(new[]{c.profile}).Distinct().Where(i=>i!=target)){
+        foreach(int i in (running??Profiles.Processes().Values.Concat(RelayWorker.ProfilesInUse())).Concat(new[]{c.profile}).Distinct().Where(i=>i!=target)){
             if(RunningTasks.Chats(i).Any(t=>SameDirectory(t.dir,c.dir) && (!t.idle || RunningTasks.Queued(Profiles.Homes[i],t))))
                 throw new IOException(Profiles.Names[i]+" 在同一目录有任务运行、排队或状态不明，请先核实。");
         }
@@ -290,10 +327,18 @@ static class Relay {
     internal static string Link(string dir,string prompt)=>"codex://new?path="+Uri.EscapeDataString(dir)+"&prompt="+Uri.EscapeDataString(prompt);
     internal static readonly System.Threading.SemaphoreSlim Sending=new System.Threading.SemaphoreSlim(1,1);
     // Route to the selected Electron instance, never the system-wide URL handler.
-    internal static async Task<bool> Open(int target,string dir,string prompt,Action confirm,Action beforeOpen,int source=-1){
+    internal static Task OpenDraft(int target,string dir,string prompt,Action beforeOpen)=>
+        Route(target,Link(dir,prompt),true,beforeOpen,-1);
+    internal static Task View(int target,string thread,int source){
+        string id=Guid.ParseExact(thread,"D").ToString("D");
+        // View the already submitted thread. A deep link never sends this turn.
+        return Route(target,"codex://threads/"+id,false,()=>{},source);
+    }
+    static async Task Route(int target,string url,bool draft,Action beforeOpen,int source){
+        if(target<0 || target>=Profiles.EnabledCount || target==Profiles.LoginTarget)throw new IOException("窗口已变化。");
         var map=await Profiles.ProcessesAsync(target,true).ConfigureAwait(false);
         if(!map.ContainsValue(target)){
-            if(!RunningTasks.CanReceive(target))throw new IOException("接手账号已不空闲。");
+            if(draft && !RunningTasks.CanReceive(target))throw new IOException("接手账号已不空闲。");
             Profiles.Launch(target);
             for(int attempt=0;attempt<24;attempt++){
                 await Task.Delay(500).ConfigureAwait(false);
@@ -320,7 +365,7 @@ static class Relay {
             info.EnvironmentVariables["CODEX_ELECTRON_USER_DATA_PATH"]=data;
             info.Arguments="--user-data-dir=\""+data+"\" ";
         }
-        info.Arguments+="\""+Link(dir,prompt)+"\"";
+        info.Arguments+="\""+url+"\"";
         void CheckWindow(){
             if(!map.Live(pid) || !WindowHealth.SameWindow(hwnd,pid) || !WindowHealth.IsWindowEnabled(hwnd))
                 throw new IOException("接手窗口已变化或有弹窗。");
@@ -335,8 +380,5 @@ static class Relay {
         if(Native.IsIconic(hwnd))Native.ShowWindowAsync(hwnd,activate?9:4);
         if(activate)Native.SetForegroundWindow(hwnd);
         using(var launched=Process.Start(info)){}
-        if(confirm==null)return false;
-        try{return await RelaySend.TrySend(hwnd,pid,map,target,prompt,confirm,source>=0).ConfigureAwait(false);}
-        catch(Exception){return false;} // The draft may still be open. Never retry a send.
     }
 }

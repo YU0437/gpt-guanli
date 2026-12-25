@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 
 // Only the console check uses these fixtures. Never control a real window,
 // connect a real account or put test data in a user's Codex directory.
@@ -39,6 +40,8 @@ static partial class Regression {
         CheckRelayIdle();
         CheckRelayAccounts();
         CheckRelayLifecycle();
+        CheckAutomaticDiscovery();
+        CheckModelTransport();
         CheckRelayFlow();
     }
     static void CheckRelayIdle(){
@@ -54,12 +57,20 @@ static partial class Regression {
         try{
             Test(false,"missing state");
             Fixture(state,sql=>{
-                sql(@"CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path,cwd,archived,thread_source,agent_role,first_user_message)");
+                sql(@"CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path,cwd,archived,thread_source,agent_role,first_user_message,model_provider,model,reasoning_effort)");
                 Test(true,"new empty profile");
-                sql(@"INSERT INTO threads VALUES('primary','missing','D:\another-project',0,'user',NULL,'prompt-1')");
+                sql(@"INSERT INTO threads VALUES('primary','missing','D:\another-project',0,'user',NULL,'prompt-1','openai','fixture-model','high')");
                 RequireRelay(RunningTasks.Received(home,@"d:\another-project\","prompt-1") &&
                     !RunningTasks.Received(home,@"D:\wrong","prompt-1") &&
                     !RunningTasks.Received(home,@"D:\another-project","prompt-2"),"exact receipt and project");
+                var expected=RelayModel.Parse("openai","fixture-model","high",null);
+                bool Got()=>RunningTasks.Received(home,@"D:\another-project","prompt-1","primary",expected);
+                RequireRelay(Got() && !RunningTasks.Received(home,@"D:\another-project","prompt-1","wrong",expected),"receipt thread");
+                sql("UPDATE threads SET model='default-model'");
+                RequireRelay(!Got(),"wrong model in receipt");
+                sql("UPDATE threads SET model='fixture-model',reasoning_effort='low'");
+                RequireRelay(!Got(),"wrong effort in receipt");
+                sql("UPDATE threads SET reasoning_effort='high'");
                 Test(false,"no projected history");
                 Fixture(history,turn=>{
                     turn(@"CREATE TABLE thread_turns(thread_id,turn_id,status,started_at,completed_at,rollout_ordinal)");
@@ -118,7 +129,8 @@ static partial class Regression {
         }
         var a=Account("a","a@invalid");
         var b=Account("b","b@invalid",usage);
-        RequireRelay(a.Different(b) && !a.Different(Account("b","A@INVALID")) &&
+        RequireRelay(a.Same(Account("a","A@INVALID")) && !a.Same(b) && !a.Same(Account("a","new@invalid")) &&
+            a.Different(b) && !a.Different(Account("b","A@INVALID")) &&
             !a.Different(Account("a","changed@invalid")) && !a.Different(null),"same real account in two windows");
         RequireRelay(b.quota.shortTerm.Left==66 && b.quota.week.Left==58 && AutoRelay.Available(b.quota),"multi-bucket, reversed windows");
         RequireRelay(!AutoRelay.Available(Account("b","b@invalid","{\"ordinaryUsageAllowed\":false,"+usage.Substring(1)).quota),
@@ -129,6 +141,125 @@ static partial class Regression {
             info.EnvironmentVariables["CODEX_HOME"]==null && info.CreateNoWindow,"default account isolation");
         Console.WriteLine("Passed: different login, non-mutating account checks and live five-hour and weekly quota validation.");
     }
+    static void CheckAutomaticDiscovery(){
+        string root=Path.Combine(Path.GetTempPath(),"GPTWheel-discover-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        void Tick(AutoRelay job)=>job.Step().GetAwaiter().GetResult();
+        try{
+            var watch=new RelayDiscovery();
+            var first=new FakeDesktop(root){quota=Limits(5)};
+            var c=first.chat;c.started=100;
+            bool Eligible(Quota q)=>RelayDiscovery.Candidate(c,q,100,130) && watch.Allowed(c);
+            RequireRelay(Eligible(first.quota) && !Eligible(Limits(5.1)) && !Eligible(Limits(70,0)) &&
+                !RelayDiscovery.Candidate(c,first.quota,101,130),"automatic, no shortcut; no stale process");
+            watch.Dismiss(c);
+            RequireRelay(!Eligible(first.quota),"cancelled turn not re-armed");
+            c.turn="turn-2";
+            RequireRelay(Eligible(first.quota),"new turn monitored");
+            var missing=new AutoRelay(c,first,true);
+            Tick(missing);
+            RequireRelay(!missing.done && first.stops==0 && missing.status.Contains("模型"),"no model, do not interrupt");
+            c.turn="turn-1";
+            File.AppendAllText(c.path,"{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"unrelated\",\"model\":\"other\"}}\n");
+            var draft=Relay.Extract(c,true);
+            RequireRelay(draft.localDesktop && draft.model.id=="fixture-model" && draft.model.effort=="high",
+                "model comes from exact turn");
+            File.AppendAllText(c.path,"{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"new-model\",\"effort\":\"max\"}}\n");
+            RequireRelay(Relay.Extract(c,true).model.id=="new-model","latest context of same turn");
+            var other=new FakeDesktop(root){quota=Limits(0),idle=true};
+            File.WriteAllText(other.chat.path,File.ReadAllText(other.chat.path).Replace("Codex Desktop","unrelated-client"));
+            Tick(new AutoRelay(other.chat,other,true));
+            RequireRelay(other.stops==0 && other.sends==0,"no automatic non-desktop takeover");
+            var waiting=new FakeDesktop(root){quota=Limits(0),idle=true};
+            waiting.End("failed");
+            waiting.chat.ended=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var delayed=new AutoRelay(waiting.chat,waiting,true);
+            Tick(delayed);
+            RequireRelay(!delayed.done && waiting.sends==0,"terminal event has not flushed");
+            File.AppendAllText(waiting.chat.path,"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"error\":{\"codex_error_info\":\"server_error\"}}}\n");
+            Tick(delayed);
+            RequireRelay(delayed.done && waiting.sends==0,"ignore late non-quota failure");
+            foreach(string mode in new[]{"completed","interrupted","cancelled","failed"}){
+                var d=new FakeDesktop(root){quota=Limits(0),idle=true};
+                d.End(mode);
+                d.chat.started=110;d.chat.ended=131;
+                RequireRelay(RelayDiscovery.Candidate(d.chat,d.quota,100,130)==(mode=="failed") &&
+                    !RelayDiscovery.Candidate(d.chat,d.quota,100,131),"no historical replay "+mode);
+                if(mode!="failed")continue;
+                var skip=new AutoRelay(d.chat,d,true);Tick(skip);
+                RequireRelay(skip.done && d.sends==0,"failure must be quota-related");
+                File.AppendAllText(d.chat.path,"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"error\":{\"codex_error_info\":\"usage_limit_exceeded\"}}}\n");
+                var job=new AutoRelay(d.chat,d,true);Tick(job);Tick(job);
+                RequireRelay(job.done && d.stops==0 && d.sends==1,"quota failure between polls");
+            }
+            var jobs=new[]{new FakeDesktop(root){quota=Limits(5)},new FakeDesktop(root){quota=Limits(1)}};
+            foreach(var d in jobs){
+                var job=new AutoRelay(d.chat,d,true);
+                Tick(job);d.End("interrupted");Tick(job);
+                RequireRelay(job.Suspended && d.stops==1,"independent holds");
+                job.Cancel(true);
+            }
+            var restored=AutoRelay.RestoreAll(0,jobs[0]).ToArray();
+            RequireRelay(restored.Length==2 && restored.All(j=>j.Discovered) && restored.Select(j=>j.Id).Distinct().Count()==2,
+                "multiple simultaneous holds on one profile");
+            foreach(var job in restored)job.Cancel();
+            RequireRelay(AutoRelay.Restore(0,jobs[0])==null,"cleared independent holds");
+            Console.WriteLine("Passed: automatic discovery, per-turn cancellation, model context, terminal failure fallback and concurrent restart.");
+        }finally{
+            foreach(var file in Directory.GetFiles(root))File.Delete(file);
+            Directory.Delete(root);
+        }
+    }
+    static void CheckModelTransport(){
+        var json=new JavaScriptSerializer();
+        var token=CancellationToken.None;
+        const string dir=@"D:\交接项目 & test",prompt="接力测试",name="original-model",level="persistent";
+        string thread=Guid.NewGuid().ToString("D"),turn=Guid.NewGuid().ToString("D");
+        var model=RelayModel.Parse("openai",name,level,"workspace-write");
+        RequireRelay(model!=null && model.sandbox=="workspace-write" &&
+            RelayModel.Parse("openai",name,level,"danger-full-access").sandbox=="read-only" &&
+            RelayModel.Parse("other",name,level,null)==null && RelayModel.Parse("openai","a\nb",level,null)==null,
+            "validated model and sandbox ceiling");
+        string Page(int id,string m,string e,string nextCursor=null)=>json.Serialize(new{id,result=new{
+            data=new[]{new{model=m,supportedReasoningEfforts=new[]{new{reasoningEffort=e}}}},nextCursor}});
+        string Response(string selected,string effort,string path)=>json.Serialize(new{id=3,result=new{
+            cwd=path,modelProvider="openai",model=selected,reasoningEffort=effort,thread=new{id=thread,ephemeral=false}}});
+        foreach(var mode in new[]{"unavailable","no-effort","fallback","wrong-effort","wrong-dir","busy","ok","reroute"}){
+            var output=new StringWriter();
+            var response=string.Join("\n",new[]{
+                Page(1,"default-model","low","page-2"),
+                Page(2,mode=="unavailable"?"different":name,mode=="no-effort"?"low":level),
+                Response(mode=="fallback"?"default-model":name,mode=="wrong-effort"?"low":level,mode=="wrong-dir"?@"D:\wrong":dir),
+                json.Serialize(new{id=4,result=new{turn=new{id=turn,status="inProgress"}}}),
+                json.Serialize(new{method="turn/completed",@params=new{threadId=thread,turn=new{id="other",status="failed"}}}),
+                json.Serialize(new{method="model/rerouted",@params=new{threadId=thread,turnId=turn,toModel=mode=="reroute"?"changed":name}}),
+                json.Serialize(new{method="turn/completed",@params=new{threadId=thread,turn=new{id=turn,status="completed"}}})
+            });
+            var rpc=new RelayChannel(new StringReader(response),output);
+            int commits=0;
+            bool sent=false;
+            try{
+                var tid=rpc.Prepare(model,dir,token).GetAwaiter().GetResult();
+                var t=rpc.Start(tid,model,prompt,()=>{
+                    if(mode=="busy")throw new IOException();
+                    commits++;
+                },token).GetAwaiter().GetResult();
+                var worker=new RelayWorker(rpc,2,tid,t,model,dir);
+                var state=worker.Follow().GetAwaiter().GetResult();
+                RequireRelay(state.Contains(mode=="reroute"?"切换了模型":"已完成"),"turn acknowledgement "+mode);
+                sent=true;
+            }catch(IOException){}
+            string requests=output.ToString();
+            bool allowed=mode=="ok" || mode=="reroute";
+            RequireRelay(sent==allowed && commits==(allowed?1:0) && requests.Contains("turn/start")==allowed &&
+                requests.Contains(prompt)==allowed && requests.Contains("turn/interrupt")== (mode=="reroute"),mode);
+            if(allowed)RequireRelay(requests.Contains("\"allowProviderModelFallback\":false") &&
+                requests.Contains("\"model_reasoning_effort\":\"persistent\"") && requests.Contains("\"effort\":\"persistent\"") &&
+                requests.Split(new[]{"\"model\":\"original-model\""},StringSplitOptions.None).Length==3 &&
+                !requests.Contains("config/value/write"),"per-thread and per-turn model without changing defaults");
+        }
+        Console.WriteLine("Passed: paginated model catalog, exact model and effort, no fallback, no send on mismatch and reroute guard.");
+    }
     sealed class FakeDesktop:RelayDesktop {
         internal Relay.Chat chat;
         internal Quota quota=Limits(45,0);
@@ -138,6 +269,8 @@ static partial class Regression {
             chat=new Relay.Chat{profile=0,id=Guid.NewGuid().ToString("D"),turn="turn-1",dir=root,
                 path=Path.Combine(root,"rollout-"+Guid.NewGuid().ToString("D")+".jsonl"),status="inProgress"};
             File.WriteAllLines(chat.path,new[]{
+                "{\"type\":\"session_meta\",\"payload\":{\"originator\":\"Codex Desktop\",\"model_provider\":\"openai\"}}",
+                "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"fixture-model\",\"effort\":\"high\"}}",
                 "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"目标\\napi_key=private-value\"}}",
                 "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"已修改文件\"}}",
                 "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"FileChange\",\"changes\":{\"app.cs\":{\"unified_diff\":\"private-diff\"}}}}}",
@@ -157,7 +290,8 @@ static partial class Regression {
             checks++;
             if(!idle || !c.idle || choice.profile==c.profile || !draft.Matches(chat))throw new IOException();
         }
-        internal override Task<bool> Send(int i,Relay.Chat source,string prompt,Action check,Action commit){
+        internal override Task<bool> Send(Choice choice,Relay.Chat source,RelayModel model,string prompt,Action check,Action commit,CancellationToken token){
+            RequireRelay(model.id=="fixture-model" && model.effort=="high","exact model after restart");
             if(busyOnOpen)idle=false;
             commit();opens++;
             check();sends++;
@@ -236,7 +370,9 @@ static partial class Regression {
         }
         internal override void Validate(Relay.Chat c,Relay.Draft draft,Choice choice)=>
             Relay.Validate(c,draft,choice.profile,choice.quota,new[]{0,1,2});
-        internal override Task<bool> Send(int i,Relay.Chat source,string prompt,Action check,Action commit){
+        internal override Task<bool> Send(Choice choice,Relay.Chat source,RelayModel model,string prompt,Action check,Action commit,CancellationToken token){
+            int i=choice.profile;
+            RequireRelay(model.id=="fixture-model" && model.effort=="persistent","preserve source model and effort");
             if(race)targetTurn("UPDATE thread_turns SET status='inProgress',completed_at=NULL");
             commit();check();sends++;
             targetState("UPDATE threads SET cwd='"+source.dir.Replace("'","''")+"',first_user_message='"+prompt.Replace("'","''")+"'");
@@ -252,9 +388,11 @@ static partial class Regression {
         var client=new LocalProfiles(root);
         void Make(int i){
             if(i==3){
-                var chat=client.Current(0,id);
+                var discovered=RelayDiscovery.Scan(new[]{0,1,2},new long[]{1,1,1},1);
+                RequireRelay(discovered.Count==1 && discovered[0].id==id,"profile scan without hotkey");
+                var chat=discovered.Single();
                 RequireRelay(AutoRelay.Running(chat) && AutoRelay.Low(client.Usage(0)),"real active projection and threshold");
-                var job=new AutoRelay(chat,client);
+                var job=new AutoRelay(chat,client,true);
                 void Tick()=>job.Step().GetAwaiter().GetResult();
                 Tick();Tick();
                 RequireRelay(client.stops==1 && client.sends==0 && !job.done && AutoRelay.Restore(0,client)!=null,"last-minute busy guard");
@@ -274,6 +412,8 @@ static partial class Regression {
             Directory.CreateDirectory(cwd);
             var now=DateTimeOffset.UtcNow;
             File.WriteAllLines(path,new[]{
+                "{\"type\":\"session_meta\",\"payload\":{\"originator\":\"Codex Desktop\",\"model_provider\":\"openai\"}}",
+                "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"fixture-model\",\"effort\":\"persistent\"}}",
                 "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"测试新任务\"}}",
                 "{\"timestamp\":\""+now.ToString("O")+"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":"+
                 "{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":"+(i==0?95:i*10)+",\"window_minutes\":300,\"resets_at\":"+now.AddHours(1).ToUnixTimeSeconds()+"}}}}"

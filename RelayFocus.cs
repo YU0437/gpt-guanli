@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Diagnostics;
-using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 
@@ -75,38 +73,23 @@ sealed class RelayFocus {
     }
 }
 
-// Restrict both actions to the matched composer's buttons. No global
-// keystrokes or clipboard writes. A missed send match leaves a draft.
+// Only the source desktop's own turn needs a native stop button. New turns
+// are submitted via app-server, never by invoking a generic Send button.
 static class RelaySend {
     static readonly Condition Edit=new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit);
     static readonly Condition Button=new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button);
-    internal static bool Exact(string value,string prompt)=>!string.IsNullOrEmpty(prompt) &&
-        string.Equals(value?.Trim(),prompt,StringComparison.Ordinal);
-    internal static bool IsSend(string name)=>name=="发送" || name=="发送消息" || name=="Send" || name=="Send message" ||
-        name=="发送提示" || name=="Send prompt";
     internal static bool IsStop(string name)=>name=="停止" || name=="停止生成" || name=="停止任务" ||
         name=="停止回复" || name=="Stop" || name=="Stop generating" || name=="Stop task" || name=="Stop response";
 
-    static bool Current(IntPtr hwnd,int pid,ProfileMap map,int target,bool automatic)=>
-        hwnd!=IntPtr.Zero && (automatic || Native.GetForegroundWindow()==hwnd) && map.Live(pid) &&
-        map.TryGetValue(pid,out int i) && i==target && WindowHealth.SameWindow(hwnd,pid) && Profiles.Displayed(hwnd) &&
-        WindowHealth.IsWindowEnabled(hwnd);
     internal static bool IsComposer(string name)=>name!=null && name.Split(' ').Contains("ProseMirror");
     static bool Composer(AutomationElement input)=>IsComposer(input.Current.ClassName) &&
         !input.Current.IsOffscreen && input.Current.IsEnabled;
-    static bool Matches(AutomationElement input,string prompt){
-        if(!Composer(input))return false;
-        if(input.TryGetCurrentPattern(ValuePattern.Pattern,out var value))
-            return Exact(((ValuePattern)value).Current.Value,prompt);
-        return input.TryGetCurrentPattern(TextPattern.Pattern,out var text) &&
-            Exact(((TextPattern)text).DocumentRange.GetText(-1),prompt);
-    }
-    static bool Locate(IntPtr hwnd,string prompt,out AutomationElement input,out InvokePattern send){
-        input=null;send=null;
+    static bool Locate(IntPtr hwnd,out AutomationElement input,out InvokePattern stop){
+        input=null;stop=null;
         var root=AutomationElement.FromHandle(hwnd);
         if(root==null)return false;
         foreach(AutomationElement editor in root.FindAll(TreeScope.Descendants,Edit)){
-            if(prompt==null?!Composer(editor):!Matches(editor,prompt))continue;
+            if(!Composer(editor))continue;
             if(input!=null)return false;
             input=editor;
         }
@@ -118,11 +101,11 @@ static class RelaySend {
             panel=TreeWalker.ControlViewWalker.GetParent(panel);
             if(panel==null || Automation.Compare(panel,root) || panel.Current.ControlType==ControlType.Document)return false;
             foreach(AutomationElement b in panel.FindAll(TreeScope.Descendants,Button)){
-                if(!(prompt==null?IsStop(b.Current.Name):IsSend(b.Current.Name)) || !b.Current.IsEnabled || b.Current.IsOffscreen)continue;
-                if(send!=null || !b.TryGetCurrentPattern(InvokePattern.Pattern,out var pattern))return false;
-                send=(InvokePattern)pattern;
+                if(!IsStop(b.Current.Name) || !b.Current.IsEnabled || b.Current.IsOffscreen)continue;
+                if(stop!=null || !b.TryGetCurrentPattern(InvokePattern.Pattern,out var pattern))return false;
+                stop=(InvokePattern)pattern;
             }
-            if(send!=null)return true;
+            if(stop!=null)return true;
         }
         return false;
     }
@@ -132,39 +115,24 @@ static class RelaySend {
         if(pid<=0)return false;
         int count=0;
         var hwnd=Profiles.Windows(map,(h,i)=>{if(i==chat.profile)count++;})[chat.profile];
-        bool Same()=>map.Live(pid) && WindowHealth.SameWindow(hwnd,pid) && WindowHealth.IsWindowEnabled(hwnd) &&
-            Profiles.Displayed(hwnd) && RunningTasks.LocalRoute(Profiles.Homes[chat.profile])==chat.id;
-        if(count!=1 || !Same() || !Locate(hwnd,null,out var input,out var stop))return false;
+        bool SameRoute()=>map.Live(pid) && WindowHealth.SameWindow(hwnd,pid) && WindowHealth.IsWindowEnabled(hwnd) &&
+            RunningTasks.LocalRoute(Profiles.Homes[chat.profile])==chat.id;
+        bool Same()=>Profiles.Displayed(hwnd) && SameRoute();
+        if(count!=1 || !SameRoute())return false;
+        if(Native.IsIconic(hwnd)){
+            // Restore without activating. Recheck all identities on the next tick.
+            recheck();
+            if(SameRoute() && Native.IsIconic(hwnd))Native.ShowWindowAsync(hwnd,4);
+            return false;
+        }
+        if(!Same() || !Locate(hwnd,out var input,out var stop))return false;
         recheck();
         if(!Same() || !Composer(input))return false;
         // Never click a stale control that has turned back into Send.
-        if(!Locate(hwnd,null,out var editor,out stop) || !Automation.Compare(input,editor) || !Same())return false;
+        if(!Locate(hwnd,out var editor,out stop) || !Automation.Compare(input,editor) || !Same())return false;
+        recheck();
         requested();
         stop.Invoke();
         return true;
-    }
-    internal static async Task<bool> TrySend(IntPtr hwnd,int pid,ProfileMap map,int target,string prompt,Action recheck,bool automatic){
-        bool Visible()=>Current(hwnd,pid,map,target,automatic);
-        var elapsed=Stopwatch.StartNew();
-        bool seen=false;
-        while(elapsed.ElapsedMilliseconds<6500){
-            await Task.Delay(230).ConfigureAwait(false);
-            if(!Visible()){
-                if(seen)return false;
-                continue;
-            }
-            seen=true;
-            AutomationElement editor;
-            InvokePattern send;
-            try{if(!Locate(hwnd,prompt,out editor,out send))continue;}
-            catch(ElementNotAvailableException){continue;}
-            recheck();
-            if(!Visible() || !Locate(hwnd,prompt,out var fresh,out send) ||
-                !Automation.Compare(editor,fresh) || !Visible() || elapsed.ElapsedMilliseconds>=6500)return false;
-            // Do not retry Invoke, even when the app does not acknowledge it.
-            send.Invoke();
-            return true;
-        }
-        return false;
     }
 }

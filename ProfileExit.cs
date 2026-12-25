@@ -9,6 +9,7 @@ static class ProfileExit {
         return ids.Length==1?ids[0]:ids.Length==0?0:-1;
     }
     internal static string Check(ProfileMap original,int i,int pid){
+        if(RelayWorker.Busy(i))return "接力任务仍在运行，已取消退出。";
         long since=original.StartSeconds()[i];
         if(since==long.MaxValue || Target(original,i)!=pid)return "实例已变化，请重新选择。";
         if(!RunningTasks.IdleForExit(Profiles.Homes[i],since))return "有项目正在运行，已取消退出。";

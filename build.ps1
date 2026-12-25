@@ -17,7 +17,8 @@ try {
     $sources = @(
         'Launcher.cs','BrowserLogin.cs','Profiles.cs','Face.cs','Wheel.cs','Options.cs','RunningTasks.cs',
         'WindowFocus.cs','Regression.cs','MemoryCare.cs','ProfileExit.cs',
-        'Relay.cs','RelayFocus.cs','RelayWindow.cs','AutoRelay.cs','RelayAccount.cs'
+        'Relay.cs','RelayFocus.cs','RelayWindow.cs','AutoRelay.cs','RelayAccount.cs',
+        'RelayModel.cs','RelayChannel.cs','RelayDiscovery.cs','RelayInteraction.cs','RelayWorker.cs'
     )
     $flags = @(
         '/nologo','/noconfig','/nostdlib+','/optimize+','/debug-','/deterministic+',
