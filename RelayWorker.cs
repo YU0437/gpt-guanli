@@ -10,13 +10,7 @@ using System.Threading.Tasks;
 sealed class RelayWorker {
     static readonly object gate=new object();
     static readonly Dictionary<int,RelayWorker> live=new Dictionary<int,RelayWorker>();
-    // The destination desktop can launch after its first turn starts. Keep
-    // just the IDs briefly so even a fast quota failure survives the next poll.
-    sealed class LastTurn {
-        internal string thread,turn;
-        internal DateTime until;
-    }
-    static readonly Dictionary<int,LastTurn> recent=new Dictionary<int,LastTurn>();
+    internal static Action Released;
     internal static Action<string> Notify;
     readonly RelayChannel rpc;
     internal readonly int profile;
@@ -25,26 +19,7 @@ sealed class RelayWorker {
     internal readonly string directory;
     internal static bool Busy(int i){lock(gate)return live.ContainsKey(i);}
     internal static int[] ProfilesInUse(){lock(gate)return live.Keys.ToArray();}
-    internal static int[] RecentProfiles(){
-        lock(gate)return live.Keys.Concat(recent.Where(x=>x.Value.until>DateTime.UtcNow).Select(x=>x.Key)).Distinct().ToArray();
-    }
-    internal static bool Track(Relay.Chat c){
-        lock(gate)return Owns(c) || (recent.TryGetValue(c.profile,out var last) && last.thread==c.id &&
-            last.turn==c.turn && c.idle && last.until>DateTime.UtcNow);
-    }
     internal static RelayWorker[] Active(){lock(gate)return live.Values.ToArray();}
-    internal static bool Owns(Relay.Chat c){
-        lock(gate)return live.TryGetValue(c.profile,out var job) && job.thread==c.id && job.turn==c.turn;
-    }
-    internal static bool TryStop(Relay.Chat c,Action check,Action requested){
-        RelayWorker job;
-        lock(gate)if(!live.TryGetValue(c.profile,out job) || job.thread!=c.id || job.turn!=c.turn)return false;
-        check();
-        if(!Owns(c))return true;
-        requested();
-        job.Interrupt();
-        return true;
-    }
     internal void Interrupt()=>rpc.Interrupt(thread,turn);
     internal RelayWorker(RelayChannel rpc,int i,string thread,string turn,RelayModel model,string directory){
         this.rpc=rpc;profile=i;this.thread=thread;this.turn=turn;this.model=model;this.directory=directory;
@@ -121,10 +96,8 @@ sealed class RelayWorker {
         finally{
             try{rpc.Dispose();}
             finally{
-                lock(gate){
-                    recent[profile]=new LastTurn{thread=thread,turn=turn,until=DateTime.UtcNow.AddMinutes(2)};
-                    live.Remove(profile);
-                }
+                lock(gate)live.Remove(profile);
+                Released?.Invoke();
             }
         }
         Report(outcome);

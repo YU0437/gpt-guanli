@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Web.Script.Serialization;
-using System.Windows.Automation;
 
 static partial class RunningTasks {
     // Only read the navigation setting. Neither recency nor the last failed
@@ -70,69 +69,5 @@ sealed class RelayFocus {
     }
     internal bool StillCurrent(Relay.Chat c){
         return c.profile==profile && id!=null && id==c.id && RunningTasks.LocalRoute(Profiles.Homes[profile])==id;
-    }
-}
-
-// Only the source desktop's own turn needs a native stop button. New turns
-// are submitted via app-server, never by invoking a generic Send button.
-static class RelaySend {
-    static readonly Condition Edit=new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit);
-    static readonly Condition Button=new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button);
-    internal static bool IsStop(string name)=>name=="停止" || name=="停止生成" || name=="停止任务" ||
-        name=="停止回复" || name=="Stop" || name=="Stop generating" || name=="Stop task" || name=="Stop response";
-
-    internal static bool IsComposer(string name)=>name!=null && name.Split(' ').Contains("ProseMirror");
-    static bool Composer(AutomationElement input)=>IsComposer(input.Current.ClassName) &&
-        !input.Current.IsOffscreen && input.Current.IsEnabled;
-    static bool Locate(IntPtr hwnd,out AutomationElement input,out InvokePattern stop){
-        input=null;stop=null;
-        var root=AutomationElement.FromHandle(hwnd);
-        if(root==null)return false;
-        foreach(AutomationElement editor in root.FindAll(TreeScope.Descendants,Edit)){
-            if(!Composer(editor))continue;
-            if(input!=null)return false;
-            input=editor;
-        }
-        if(input==null)return false;
-        var panel=input;
-        // Some builds wrap just the editor in an extra group. Never search
-        // the whole window or document for a generic Stop button.
-        for(int depth=0;depth<3;depth++){
-            panel=TreeWalker.ControlViewWalker.GetParent(panel);
-            if(panel==null || Automation.Compare(panel,root) || panel.Current.ControlType==ControlType.Document)return false;
-            foreach(AutomationElement b in panel.FindAll(TreeScope.Descendants,Button)){
-                if(!IsStop(b.Current.Name) || !b.Current.IsEnabled || b.Current.IsOffscreen)continue;
-                if(stop!=null || !b.TryGetCurrentPattern(InvokePattern.Pattern,out var pattern))return false;
-                stop=(InvokePattern)pattern;
-            }
-            if(stop!=null)return true;
-        }
-        return false;
-    }
-    internal static bool TryStop(Relay.Chat chat,Action recheck,Action requested){
-        var map=Profiles.Processes();
-        int pid=ProfileExit.Target(map,chat.profile);
-        if(pid<=0)return false;
-        int count=0;
-        var hwnd=Profiles.Windows(map,(h,i)=>{if(i==chat.profile)count++;})[chat.profile];
-        bool SameRoute()=>map.Live(pid) && WindowHealth.SameWindow(hwnd,pid) && WindowHealth.IsWindowEnabled(hwnd) &&
-            RunningTasks.LocalRoute(Profiles.Homes[chat.profile])==chat.id;
-        bool Same()=>Profiles.Displayed(hwnd) && SameRoute();
-        if(count!=1 || !SameRoute())return false;
-        if(Native.IsIconic(hwnd)){
-            // Restore without activating. Recheck all identities on the next tick.
-            recheck();
-            if(SameRoute() && Native.IsIconic(hwnd))Native.ShowWindowAsync(hwnd,4);
-            return false;
-        }
-        if(!Same() || !Locate(hwnd,out var input,out var stop))return false;
-        recheck();
-        if(!Same() || !Composer(input))return false;
-        // Never click a stale control that has turned back into Send.
-        if(!Locate(hwnd,out var editor,out stop) || !Automation.Compare(input,editor) || !Same())return false;
-        recheck();
-        requested();
-        stop.Invoke();
-        return true;
     }
 }

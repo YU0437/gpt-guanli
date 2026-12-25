@@ -20,23 +20,11 @@ static partial class Regression {
     static partial void AutoRelayChecks(){
         var expired=Limits(0);
         expired.shortTerm.resets_at=DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeSeconds();
-        RequireRelay(AutoRelay.Low(Limits(5)) && AutoRelay.Low(Limits(0)) &&
-            !AutoRelay.Low(Limits(5.1)) && !AutoRelay.Low(Limits(80,0)) &&
-            !AutoRelay.Low(new Quota{week=Limits(0,0).week}) && !AutoRelay.Low(expired) &&
-            !AutoRelay.Low(null) && !AutoRelay.Low(Limits(double.NaN)),"five-hour threshold only");
-        RequireRelay(!AutoRelay.Available(Limits(5)) && AutoRelay.Available(Limits(6)) &&
+        RequireRelay(!AutoRelay.Available(Limits(0)) && AutoRelay.Available(Limits(1)) && AutoRelay.Available(Limits(6)) &&
             !AutoRelay.Available(Limits(100,0)) && !AutoRelay.Available(expired) &&
             !AutoRelay.Available(null) && !AutoRelay.Available(new Quota{week=Limits(10).week}),"receiver quota");
         var data=new[]{Limits(100),Limits(5),Limits(99,0),Limits(80,50),Limits(60,75),Limits(80,60)};
-        RequireRelay(RelayDesktop.Rank(0,data,Enumerable.Range(0,data.Length)).SequenceEqual(new[]{5,4,3}),"rank");
-        RequireRelay(RelaySend.IsStop("Stop generating") && RelaySend.IsStop("停止") &&
-            !RelaySend.IsStop("停止所有任务") && !RelaySend.IsStop("发送") && !RelaySend.IsStop("Stop sharing"),
-            "stop whitelist");
-        RequireRelay(RelaySend.IsComposer("ProseMirror") && RelaySend.IsComposer("tiptap ProseMirror active") &&
-            !RelaySend.IsComposer("otherProseMirror") && !RelaySend.IsComposer(null),"composer class");
-        var stale=Limits(2);
-        stale.stamp=DateTimeOffset.UtcNow.AddHours(-7);
-        RequireRelay(!AutoRelay.Low(stale),"expired usage sample without reset");
+        RequireRelay(RelayDesktop.Rank(0,data,Enumerable.Range(0,data.Length)).SequenceEqual(new[]{5,3,4,1}),"rank");
         CheckRelayIdle();
         CheckRelayAccounts();
         CheckRelayLifecycle();
@@ -147,18 +135,12 @@ static partial class Regression {
         void Tick(AutoRelay job)=>job.Step().GetAwaiter().GetResult();
         try{
             var watch=new RelayDiscovery();
-            var first=new FakeDesktop(root){quota=Limits(5)};
-            var c=first.chat;c.started=100;
-            bool Eligible(Quota q)=>RelayDiscovery.Candidate(c,q,100,130) && watch.Allowed(c);
-            RequireRelay(Eligible(first.quota) && !Eligible(Limits(5.1)) && !Eligible(Limits(70,0)) &&
-                !RelayDiscovery.Candidate(c,first.quota,101,130),"automatic, no shortcut; no stale process");
+            var first=new FakeDesktop(root);
+            var c=first.chat;
             watch.Dismiss(c);
-            RequireRelay(!Eligible(first.quota),"cancelled turn not re-armed");
+            RequireRelay(!watch.Allowed(c),"cancelled turn not re-armed");
             c.turn="turn-2";
-            RequireRelay(Eligible(first.quota),"new turn monitored");
-            var missing=new AutoRelay(c,first,true);
-            Tick(missing);
-            RequireRelay(!missing.done && first.stops==0 && missing.status.Contains("模型"),"no model, do not interrupt");
+            RequireRelay(watch.Allowed(c),"new turn monitored");
             c.turn="turn-1";
             File.AppendAllText(c.path,"{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"unrelated\",\"model\":\"other\"}}\n");
             var draft=Relay.Extract(c,true);
@@ -166,37 +148,36 @@ static partial class Regression {
                 "model comes from exact turn");
             File.AppendAllText(c.path,"{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-1\",\"model\":\"new-model\",\"effort\":\"max\"}}\n");
             RequireRelay(Relay.Extract(c,true).model.id=="new-model","latest context of same turn");
-            var other=new FakeDesktop(root){quota=Limits(0),idle=true};
+            var other=new FakeDesktop(root){idle=true};
+            other.End("failed");
             File.WriteAllText(other.chat.path,File.ReadAllText(other.chat.path).Replace("Codex Desktop","unrelated-client"));
-            Tick(new AutoRelay(other.chat,other,true));
-            RequireRelay(other.stops==0 && other.sends==0,"no automatic non-desktop takeover");
-            var waiting=new FakeDesktop(root){quota=Limits(0),idle=true};
-            waiting.End("failed");
-            waiting.chat.ended=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var delayed=new AutoRelay(waiting.chat,waiting,true);
-            Tick(delayed);
-            RequireRelay(!delayed.done && waiting.sends==0,"terminal event has not flushed");
-            File.AppendAllText(waiting.chat.path,"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"error\":{\"codex_error_info\":\"server_error\"}}}\n");
-            Tick(delayed);
-            RequireRelay(delayed.done && waiting.sends==0,"ignore late non-quota failure");
-            foreach(string mode in new[]{"completed","interrupted","cancelled","failed"}){
-                var d=new FakeDesktop(root){quota=Limits(0),idle=true};
-                d.End(mode);
-                d.chat.started=110;d.chat.ended=131;
-                RequireRelay(RelayDiscovery.Candidate(d.chat,d.quota,100,130)==(mode=="failed") &&
-                    !RelayDiscovery.Candidate(d.chat,d.quota,100,131),"no historical replay "+mode);
-                if(mode!="failed")continue;
-                var skip=new AutoRelay(d.chat,d,true);Tick(skip);
-                RequireRelay(skip.done && d.sends==0,"failure must be quota-related");
-                File.AppendAllText(d.chat.path,"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"error\":{\"codex_error_info\":\"usage_limit_exceeded\"}}}\n");
-                var job=new AutoRelay(d.chat,d,true);Tick(job);Tick(job);
-                RequireRelay(job.done && d.stops==0 && d.sends==1,"quota failure between polls");
+            Tick(new AutoRelay(other.chat,other));
+            RequireRelay(other.sends==0,"no automatic non-desktop takeover");
+            foreach(string mode in new[]{"inProgress","completed","interrupted","cancelled","failed"}){
+                var d=new FakeDesktop(root){idle=true};
+                if(mode!="inProgress")d.End(mode,false);
+                File.AppendAllText(d.chat.path,Failure().Replace("usage_limit_exceeded","server_error"));
+                var skip=new AutoRelay(d.chat,d);Tick(skip);
+                RequireRelay(skip.done && d.sends==0,"failure must be quota-related "+mode);
             }
-            var jobs=new[]{new FakeDesktop(root){quota=Limits(5)},new FakeDesktop(root){quota=Limits(1)}};
+            var manual=new FakeDesktop(root){idle=true};
+            manual.End("failed");
+            var pending=new AutoRelay(manual.chat,manual,true,true);
+            Tick(pending);Tick(pending);
+            RequireRelay(File.Exists(pending.Markdown) && pending.Confirm && manual.probes==0 && manual.sends==0,"manual confirmation gates account probes");
+            pending.Cancel(true);
+            var resume=AutoRelay.Restore(0,manual);
+            Tick(resume);
+            RequireRelay(resume.Confirm && manual.probes==0 && resume.Markdown==pending.Markdown,"manual restarts without resending");
+            manual.unsupported=true;
+            resume.Approve();Tick(resume);Tick(resume);
+            RequireRelay(resume.done && resume.destination==1 && manual.sends==1 && manual.probes==1,"approve once");
+            var jobs=new[]{new FakeDesktop(root),new FakeDesktop(root)};
             foreach(var d in jobs){
-                var job=new AutoRelay(d.chat,d,true);
-                Tick(job);d.End("interrupted");Tick(job);
-                RequireRelay(job.Suspended && d.stops==1,"independent holds");
+                d.End("failed");
+                var job=new AutoRelay(d.chat,d);
+                Tick(job);
+                RequireRelay(job.Suspended,"independent holds");
                 job.Cancel(true);
             }
             var restored=AutoRelay.RestoreAll(0,jobs[0]).ToArray();
@@ -260,11 +241,11 @@ static partial class Regression {
         }
         Console.WriteLine("Passed: paginated model catalog, exact model and effort, no fallback, no send on mismatch and reroute guard.");
     }
+    static string Failure()=>"{\"timestamp\":\""+DateTimeOffset.UtcNow.ToString("O")+"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-1\",\"error\":{\"codex_error_info\":\"usage_limit_exceeded\"}}}\n";
     sealed class FakeDesktop:RelayDesktop {
         internal Relay.Chat chat;
-        internal Quota quota=Limits(45,0);
-        internal bool queued,idle,canStop=true,uncertain,busyOnOpen;
-        internal int stops,opens,sends,checks;
+        internal bool queued,idle,uncertain,busyOnOpen,unsupported;
+        internal int probes,opens,sends,checks;
         internal FakeDesktop(string root):base(root,i=>false){
             chat=new Relay.Chat{profile=0,id=Guid.NewGuid().ToString("D"),turn="turn-1",dir=root,
                 path=Path.Combine(root,"rollout-"+Guid.NewGuid().ToString("D")+".jsonl"),status="inProgress"};
@@ -279,26 +260,27 @@ static partial class Regression {
         }
         internal override Relay.Chat Current(int i,string id)=>chat;
         internal override bool Queued(Relay.Chat c)=>queued;
-        internal override Quota Usage(int i)=>quota;
-        internal override void Stop(Relay.Chat c,Action check,Action requested){
-            if(!canStop)return;
-            check();requested();stops++;
+        internal override Task<Candidates> Choose(int source,CancellationToken token){
+            probes++;
+            return Task.FromResult(new Candidates{ranked=!idle?new Choice[0]:unsupported?new[]{new Choice{profile=2,quota=Limits(95)},new Choice{profile=1,quota=Limits(90)}}:new[]{new Choice{profile=1,quota=Limits(90)}}});
         }
-        internal override Task<Choice> Choose(int source,CancellationToken token)=>
-            Task.FromResult(idle?new Choice{profile=1,quota=Limits(90)}:null);
         internal override void Validate(Relay.Chat c,Relay.Draft draft,Choice choice){
             checks++;
             if(!idle || !c.idle || choice.profile==c.profile || !draft.Matches(chat))throw new IOException();
         }
         internal override Task<bool> Send(Choice choice,Relay.Chat source,RelayModel model,string prompt,Action check,Action commit,CancellationToken token){
             RequireRelay(model.id=="fixture-model" && model.effort=="high","exact model after restart");
+            if(unsupported && choice.profile==2)throw new RelayModel.Unavailable();
             if(busyOnOpen)idle=false;
             commit();opens++;
             check();sends++;
             if(uncertain)throw new IOException();
             return Task.FromResult(true);
         }
-        internal void End(string status){chat.idle=true;chat.status=status;}
+        internal void End(string status,bool limit=true){
+            chat.idle=true;chat.status=status;
+            if(limit && status=="failed")File.AppendAllText(chat.path,Failure());
+        }
     }
     static void CheckRelayLifecycle(){
         string root=Path.Combine(Path.GetTempPath(),"GPTWheel-auto-"+Guid.NewGuid().ToString("N"));
@@ -307,15 +289,11 @@ static partial class Regression {
         try{
             var client=new FakeDesktop(root);
             var job=new AutoRelay(client.chat,client);
-            Tick(job);
-            RequireRelay(client.stops==0 && !job.done,"weekly-only must not stop");
-            client.quota=Limits(5);client.queued=true;Tick(job);
-            client.queued=false;client.canStop=false;Tick(job);
-            RequireRelay(client.stops==0 && client.opens==0,"queue or no matched stop button");
-            client.canStop=true;Tick(job);Tick(job);
-            RequireRelay(client.stops==1 && client.opens==0 && !job.done,"stop once and wait");
+            client.queued=true;Tick(job);
+            RequireRelay(client.probes==0 && client.opens==0,"source queue guard");
+            client.queued=false;
             File.AppendAllText(client.chat.path,"{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"停止前最后进度\"}}\n");
-            client.End("interrupted");Tick(job);Tick(job);
+            client.End("failed");Tick(job);Tick(job);
             RequireRelay(!job.done && client.opens==0 && job.status.Contains("挂起"),"suspend without target");
             job.Cancel(true);
             job=AutoRelay.Restore(0,client);
@@ -323,17 +301,16 @@ static partial class Regression {
             client.idle=true;client.busyOnOpen=true;Tick(job);
             RequireRelay(client.opens==0 && !job.done && AutoRelay.Restore(0,client)!=null,"busy during target startup");
             client.idle=true;client.busyOnOpen=false;Tick(job);Tick(job);
-            RequireRelay(job.done && client.sends==1 && client.opens==1 && client.checks>=5 &&
+            RequireRelay(job.done && client.sends==1 && client.opens==1 && client.checks>=4 &&
                 AutoRelay.Restore(0,client)==null,"resume and send once");
             string summary=File.ReadAllText(Directory.GetFiles(root,"relay-*.md").Single());
             foreach(string expected in new[]{"最近进展","目标","停止前最后进度","app.cs","npm test 退出码 0"})
                 RequireRelay(summary.Contains(expected),"summary "+expected);
             RequireRelay(!summary.Contains("private-"),"unredacted summary");
             foreach(string mode in new[]{"completed","turn","changed","cancel","uncertain","manual-stop"}){
-                client=new FakeDesktop(root){quota=Limits(1)};
+                client=new FakeDesktop(root);
                 job=new AutoRelay(client.chat,client);
-                if(mode!="manual-stop")Tick(job);
-                client.End(mode=="completed"?"completed":"interrupted");
+                client.End(mode=="completed"?"completed":mode=="manual-stop"?"interrupted":"failed");
                 Tick(job);
                 if(mode=="turn")client.chat.turn="turn-2";
                 if(mode=="changed")File.AppendAllText(client.chat.path,"{}\n");
@@ -342,7 +319,7 @@ static partial class Regression {
                 Tick(job);Tick(job);
                 RequireRelay(job.done && client.sends==(client.uncertain?1:0) && AutoRelay.Restore(0,client)==null,mode);
             }
-            Console.WriteLine("Passed: arm, 5% trigger, confirmed stop, summary, hold, restart, busy-at-open, resume, changes, cancel and never retry ambiguous sends.");
+            Console.WriteLine("Passed: confirmed exhaustion, manual approval, summary, hold, restart, busy-at-open, resume, changes, cancel and never retry ambiguous sends.");
         }finally{
             foreach(var f in Directory.GetFiles(root))File.Delete(f);
             Directory.Delete(root);
@@ -353,20 +330,18 @@ static partial class Regression {
     // validation, on-disk suspension and acknowledgement together.
     sealed class LocalProfiles:RelayDesktop {
         internal Action<string> sourceTurn,targetTurn,targetState;
-        internal int stops,sends;
-        internal bool race=true;
+        internal int sends;
+        internal bool race=true,distinct;
+        internal int probed;
         internal LocalProfiles(string folder):base(folder,i=>false){}
         internal override Task<RelayAccount> Account(int i,bool usage,CancellationToken token){
+            if(usage)Interlocked.Increment(ref probed);
             var response=string.Join("\n",new[]{
                 "{\"id\":1,\"result\":{}}",
-                "{\"id\":2,\"result\":{\"userId\":\""+(i==2?"receiver":"sender")+"\",\"account\":{\"type\":\"chatgpt\"}}}",
-                "{\"id\":3,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"windowDurationMins\":300,\"usedPercent\":10}}}}"
+                "{\"id\":2,\"result\":{\"userId\":\""+(i==2?"receiver":i==1 && distinct?"other":"sender")+"\",\"account\":{\"type\":\"chatgpt\"}}}",
+                "{\"id\":3,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"windowDurationMins\":300,\"usedPercent\":"+(i==1?40:10)+"}}}}"
             });
             return RelayAccount.Query(new StringReader(response),new StringWriter(),usage,token);
-        }
-        internal override void Stop(Relay.Chat c,Action check,Action requested){
-            check();requested();stops++;
-            sourceTurn("UPDATE thread_turns SET status='interrupted',completed_at=10");
         }
         internal override void Validate(Relay.Chat c,Relay.Draft draft,Choice choice)=>
             Relay.Validate(c,draft,choice.profile,choice.quota,new[]{0,1,2});
@@ -388,14 +363,36 @@ static partial class Regression {
         var client=new LocalProfiles(root);
         void Make(int i){
             if(i==3){
-                var discovered=RelayDiscovery.Scan(new[]{0,1,2},new long[]{1,1,1},1);
-                RequireRelay(discovered.Count==1 && discovered[0].id==id,"profile scan without hotkey");
-                var chat=discovered.Single();
-                RequireRelay(AutoRelay.Running(chat) && AutoRelay.Low(client.Usage(0)),"real active projection and threshold");
+                string sourcePath=client.Current(0,id).path;
+                int hits=0,errors=0,alerts=0;
+                Relay.Chat chat=null;
+                using(var found=new ManualResetEventSlim())
+                using(var watcher=new RelayDiscovery.Subscription(0,Profiles.Homes[0],
+                    c=>{chat=c;Interlocked.Increment(ref hits);found.Set();},(n,end,file)=>{},n=>Interlocked.Increment(ref errors))){
+                    watcher.Empty=(n,minutes)=>{if(minutes==300)Interlocked.Increment(ref alerts);};
+                    var sample="{\"timestamp\":\""+DateTimeOffset.UtcNow.AddMilliseconds(5).ToString("O")+"\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"window_minutes\":300,\"used_percent\":100}}}}\n";
+                    File.AppendAllText(sourcePath,sample+sample);
+                    var line=Failure();
+                    File.AppendAllText(sourcePath,Failure().Replace("usage_limit_exceeded","server_error")+
+                        Failure().Replace("event_msg","response_item")+line.Substring(0,line.Length-8));
+                    RequireRelay(!found.Wait(350),"ignore 5%, unrelated failures and split lines");
+                    File.AppendAllText(sourcePath,line.Substring(line.Length-8));
+                    RequireRelay(!found.Wait(230),"journal alone must not supersede a running source");
+                    client.sourceTurn("UPDATE thread_turns SET status='failed',completed_at=10");
+                    RequireRelay(found.Wait(5000) && chat.id==id && chat.idle,"native notification after delayed commit");
+                    File.AppendAllText(sourcePath,line);
+                    Thread.Sleep(300);
+                    RequireRelay(hits==1 && alerts==1 && errors==0,"duplicate terminal notifications");
+                }
+                client.distinct=true;
+                var candidates=client.Choose(0,CancellationToken.None).GetAwaiter().GetResult();
+                RequireRelay(client.probed==2 && candidates.ranked.Select(c=>c.profile).SequenceEqual(new[]{2,1}) &&
+                    candidates.ranked[0].quota.shortTerm.Left==90,"live ranking overrides reverse cache order");
+                client.distinct=false;
                 var job=new AutoRelay(chat,client,true);
                 void Tick()=>job.Step().GetAwaiter().GetResult();
                 Tick();Tick();
-                RequireRelay(client.stops==1 && client.sends==0 && !job.done && AutoRelay.Restore(0,client)!=null,"last-minute busy guard");
+                RequireRelay(client.sends==0 && !job.done && AutoRelay.Restore(0,client)!=null,"last-minute busy guard");
                 client.race=false;
                 client.targetTurn("UPDATE thread_turns SET status='completed',completed_at=11");
                 Tick();Tick();
@@ -433,7 +430,7 @@ static partial class Regression {
         try{
             Profiles.EnabledCount=3;
             Make(0);
-            Console.WriteLine("Passed: end-to-end SQLite plus rollout, duplicate login excluded, receiver races and exact delivery receipt.");
+            Console.WriteLine("Passed: Windows notifications, split writes, delayed SQLite, deduplication, live ranking over reverse cache, duplicate login, races and exact receipt.");
         }finally{
             Array.Copy(originals,Profiles.Homes,3);
             Profiles.EnabledCount=initial;

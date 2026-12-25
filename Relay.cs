@@ -239,7 +239,7 @@ static class Relay {
             if(last==null)throw new IOException("没有读到可交接的用户消息。请确认会话已保存到本机。");
             var b=new StringBuilder();
             b.AppendLine("# 任务接力").AppendLine("原项目  "+chat.dir).AppendLine("原会话状态  "+chat.State);
-            if(summary)b.AppendLine("\n## 接续说明").AppendLine("五小时额度不足，原任务暂停。请核对项目中已保存的改动和验证结果，从尚未完成的步骤继续。不要覆盖其他改动或重复已完成的操作。");
+            if(summary)b.AppendLine("\n## 接续说明").AppendLine((quotaFailure?"原任务因额度耗尽而中断。":"原任务已中断。")+"请核对项目中已保存的改动和验证结果，从尚未完成的步骤继续。不要覆盖其他改动或重复已完成的操作。");
             b.AppendLine("\n## 最近一次用户要求").AppendLine(last);
             if(requests.Count>0){
                 b.AppendLine("\n## 最初目标与后续调整").AppendLine(initial);
@@ -268,23 +268,9 @@ static class Relay {
         return draft;
     }
 
-    static readonly Draft[] snapshots=new Draft[Profiles.Count];
-    internal static Draft Preview(Chat c){
-        var draft=snapshots[c.profile];
-        return draft!=null && draft.Matches(c)?draft:Extract(c);
-    }
     internal static double? Left(Quota q){
         double? a=q?.shortTerm?.Left,b=q?.week?.Left;
         return a.HasValue && b.HasValue?Math.Min(a.Value,b.Value):a??b;
-    }
-    internal static void Prepare(int i,double? left){
-        if(!(left<=10)){snapshots[i]=null;return;}
-        var c=RunningTasks.Chats(i).FirstOrDefault();
-        if(c==null || c.updated<DateTimeOffset.UtcNow.AddHours(-6).ToUnixTimeSeconds()){snapshots[i]=null;return;}
-        var old=snapshots[i];
-        if(old!=null && old.Matches(c))return;
-        if(left>5 && old?.turn==c.turn && old?.path==c.path)return;
-        snapshots[i]=Extract(c);
     }
     internal static void CheckSource(Chat c,Draft draft,IEnumerable<Chat> current){
         var fresh=current.FirstOrDefault(t=>t.id==c.id && t.profile==c.profile);
@@ -295,9 +281,7 @@ static class Relay {
     internal static bool SameDirectory(string a,string b)=>string.Equals(a.TrimEnd('\\'),b.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);
     internal static void Validate(Chat c,Draft draft,int target,Quota verified=null,IEnumerable<int> running=null){
         if(target<0 || target>=Profiles.EnabledCount || target==c.profile)throw new IOException("请选择其他接手账号。");
-        var quota=Quota.Read(Profiles.Homes[target],true);
-        if(verified==null ? !(Left(quota)>0) : !AutoRelay.Available(verified) ||
-            (quota!=null && quota.stamp>=verified.stamp && !AutoRelay.Available(quota)))
+        if(verified==null ? !(Left(Quota.Read(Profiles.Homes[target],true))>0) : !AutoRelay.Available(verified))
             throw new IOException("接手账号没有可确认的可用额度，请刷新。");
         foreach(int i in (running??Profiles.Processes().Values.Concat(RelayWorker.ProfilesInUse())).Concat(new[]{c.profile}).Distinct().Where(i=>i!=target)){
             if(RunningTasks.Chats(i).Any(t=>SameDirectory(t.dir,c.dir) && (!t.idle || RunningTasks.Queued(Profiles.Homes[i],t))))
@@ -315,10 +299,10 @@ static class Relay {
                 File.GetLastWriteTimeUtc(path)<DateTime.UtcNow.AddDays(-7))File.Delete(path);
         }
     }
-    internal static string Save(string text,string folder=null){
+    internal static string Save(string text,string folder=null,Guid? id=null){
         folder=folder??Folder;
         Directory.CreateDirectory(folder);
-        string path=Path.Combine(folder,"relay-"+Guid.NewGuid().ToString("N")+".md");
+        string path=Path.Combine(folder,"relay-"+(id??Guid.NewGuid()).ToString("N")+".md");
         using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None))
         using(var w=new StreamWriter(f,new UTF8Encoding(true)))w.Write(text);
         return path;

@@ -26,7 +26,6 @@ class Wheel : Window {
     bool held,stayOpen,refreshing,opening,counting,refreshAgain,discovering;
     IntPtr repaired;
     bool warmed;
-    int refreshTick;
     long nextQuotaUpdate=long.MaxValue;
     int selection;
     readonly HashSet<int> waking=new HashSet<int>();
@@ -76,6 +75,7 @@ class Wheel : Window {
         try{Profiles.SaveNumbered(Profiles.CountFile,n);}
         catch(Exception ex){Notice("多开数量未更改，无法保存设置 • "+ex.Message);return false;}
         Profiles.EnabledCount=n+1;
+        monitor.Bind();
         face.SetCount(Profiles.EnabledCount);
         view++;
         RefreshQuotas();
@@ -118,17 +118,26 @@ class Wheel : Window {
         menu.Items.Add("打开轮盘",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>Open(false))));
         AddProfileMenus(menu,ChangeNumbered,i=>Dispatcher.BeginInvoke(new Action(()=>SignIn(i))));
         menu.Items.Add("任务接力    F3 + F4",null,(s,e)=>Dispatcher.BeginInvoke(new Action(()=>ShowRelay(-1))));
-        var enabled=new Forms.ToolStripMenuItem("自动检测并接力 · 5% · 原模型");
-        enabled.Click+=(s,e)=>monitor.SetEnabled(!monitor.Enabled);
+        var enabled=new Forms.ToolStripMenuItem("耗尽后自动接力 · 原模型");
+        enabled.Click+=(s,e)=>monitor.SetEnabled(true);
+        var confirm=new Forms.ToolStripMenuItem("耗尽时提醒 · 手动确认");
+        confirm.Click+=(s,e)=>monitor.SetEnabled(false);
         menu.Items.Add(enabled);
+        menu.Items.Add(confirm);
         var pending=new Forms.ToolStripMenuItem("接力中的任务");
         menu.Items.Add(pending);
         menu.Opening+=(s,e)=>{
             pending.DropDownItems.Clear();
             enabled.Checked=monitor.Enabled;
+            confirm.Checked=!monitor.Enabled;
             foreach(var job in monitor.Jobs){
                 string project=Relay.TrimText(job.Label,24).Replace("&","&&");
-                pending.DropDownItems.Add(Profiles.Names[job.Profile]+" · "+project+" · "+job.status+"    取消本轮",null,(o,a)=>monitor.Cancel(job));
+                var item=new Forms.ToolStripMenuItem(Profiles.Names[job.Profile]+" · "+project+" · "+job.Badge);
+                item.DropDownItems.Add(new Forms.ToolStripMenuItem(job.status){Enabled=false});
+                item.DropDownItems.Add(job.Confirm?"确认接力到最高额度空闲账号":"重新查找空闲账号",null,(o,a)=>monitor.Confirm(job));
+                if(job.Markdown!=null)item.DropDownItems.Add("复制 MD 文件和正文",null,(o,a)=>monitor.Copy(job));
+                item.DropDownItems.Add("取消本轮接力",null,(o,a)=>monitor.Cancel(job));
+                pending.DropDownItems.Add(item);
             }
             foreach(var worker in RelayWorker.Active()){
                 var item=new Forms.ToolStripMenuItem(Profiles.Names[worker.profile]+" · "+worker.model.Display);
@@ -183,6 +192,10 @@ class Wheel : Window {
             Text="GPT 轮盘 · "+Combo,ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(s,e)=>{if(e.Button==Forms.MouseButtons.Left)Dispatcher.BeginInvoke(new Action(()=>Open(false)));};
         monitor=new RelayMonitor(Notice);
+        tray.BalloonTipClicked+=(s,e)=>Dispatcher.BeginInvoke(new Action(()=>{
+            var job=monitor.Jobs.LastOrDefault(j=>j.Confirm);
+            if(job!=null)ShowRelay(job.Profile,new RelayFocus(job.Profile,job.Id));
+        }));
         Closing+=(s,e)=>{
             if(RelayWorker.Active().Length==0 && Relay.Sending.CurrentCount>0)return;
             e.Cancel=true;
@@ -209,11 +222,14 @@ class Wheel : Window {
             if(held && (!keys.Down() || (keys.PassiveOpen && !opening &&
                 Native.GetForegroundWindow()!=foregroundBeforeOpen)))Dismiss();
         };
+        monitor.Updated+=(i,path)=>{
+            if(!IsVisible)return;
+            RefreshCounts();
+            if(path!=null)RefreshQuotas(i,path);
+        };
         badgeTimer.Tick+=(s,e)=>{
             UpdateForeground();
-            RefreshCounts();
-            if(++refreshTick%2==0)RefreshQuotas();
-            if(refreshTick%2==0)Discover();
+            if(DateTimeOffset.UtcNow.ToUnixTimeSeconds()>=nextQuotaUpdate)PaintQuotas(face.quotas);
         };
         Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{
             Discover();
@@ -257,7 +273,7 @@ class Wheel : Window {
             Profiles.LoginTarget=-1;
             Profiles.Launch(i);
         }catch(Exception ex){MessageBox.Show(ex.Message,title,MessageBoxButton.OK,MessageBoxImage.Warning);}
-        finally{login=null;Profiles.LoginTarget=-1;}
+        finally{login=null;Profiles.LoginTarget=-1;monitor.Wake();}
     }
     int relayRequest;
     bool relayOpening;
@@ -271,22 +287,15 @@ class Wheel : Window {
         }
         relayOpening=true;
         RelayFocus current=null;
-        Relay.Chat task=null;
         if(foreground!=IntPtr.Zero && foreground==Native.GetForegroundWindow()){
             try{
                 var profiles=await Profiles.ProcessesAsync();
                 current=await Task.Run(()=>RelayFocus.Capture(foreground,profiles));
-                if(current?.id!=null)task=await Task.Run(()=>{
-                    var chats=RunningTasks.Chats(current.profile,current.id);
-                    int n=current.Match(chats);
-                    return n>=0 && current.StillCurrent(chats[n])?chats[n]:null;
-                });
             }catch(Exception){/* Preserve the normal account picker if the window is unavailable. */}
         }
         if(request!=relayRequest)return;
         relayOpening=false;
         if(foreground!=Native.GetForegroundWindow())return;
-        if(!monitor.Enabled && AutoRelay.Running(task) && !monitor.Reserved(task.profile) && monitor.Arm(task))return;
         ShowRelay(current?.profile??-1,current);
     }
     void ShowRelay(int i,RelayFocus current=null){
@@ -412,22 +421,17 @@ class Wheel : Window {
             if(IsVisible && (current!=map || view!=generation))RefreshCounts();
         }
     }
-    async void RefreshQuotas(){
+    async void RefreshQuotas(int profile=-1,string path=null){
         if(refreshing){refreshAgain=true;return;}
         refreshing=true;
         try{
-            var data=await Task.Run(Profiles.ReadQuotas);
-            long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            if(!data.SequenceEqual(face.quotas) || now>=nextQuotaUpdate){
-                nextQuotaUpdate=long.MaxValue;
-                foreach(var q in data){
-                    if(q?.week!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.week.NextUpdate(now));
-                    if(q?.shortTerm!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.shortTerm.NextUpdate(now));
-                }
-                face.quotas=data;
-                if(face.Reflow(now) && IsVisible)HoverAt(Mouse.GetPosition(face));
-                if(IsVisible)face.InvalidateVisual();
+            Quota[] data;
+            if(profile<0)data=await Task.Run(Profiles.ReadQuotas);
+            else{
+                data=(Quota[])face.quotas.Clone();
+                data[profile]=await Task.Run(()=>Quota.ChangedFile(path,data[profile]));
             }
+            PaintQuotas(data);
             if(!warmed){
                 warmed=true;
                 _=Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(()=>{
@@ -438,6 +442,19 @@ class Wheel : Window {
         finally{
             refreshing=false;
             if(refreshAgain){refreshAgain=false;RefreshQuotas();}
+        }
+    }
+    void PaintQuotas(Quota[] data){
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if(!data.SequenceEqual(face.quotas) || now>=nextQuotaUpdate){
+            nextQuotaUpdate=long.MaxValue;
+            foreach(var q in data){
+                if(q?.week!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.week.NextUpdate(now));
+                if(q?.shortTerm!=null)nextQuotaUpdate=Math.Min(nextQuotaUpdate,q.shortTerm.NextUpdate(now));
+            }
+            face.quotas=data;
+            if(face.Reflow(now) && IsVisible)HoverAt(Mouse.GetPosition(face));
+            if(IsVisible)face.InvalidateVisual();
         }
     }
     void Open(bool hot){
@@ -491,7 +508,6 @@ class Wheel : Window {
         ShowActivated=!keys.PassiveOpen;
         Show();
         if(!keys.PassiveOpen)Activate();
-        refreshTick=0;
         Discover();
         RefreshCounts();
         badgeTimer.Start();

@@ -36,9 +36,7 @@ static partial class Regression {
             focus.Match(new[]{other})!=-1 || focus.Match(new[]{open,open})!=-1 ||
             new RelayFocus(2,current).Match(new[]{open})!=-1 ||
             new RelayFocus(4,null).Match(new[]{open})!=-1)throw new Exception("shortcut thread match");
-        if(!RelaySend.IsStop("停止") || RelaySend.IsStop("发送") || RelaySend.IsStop("停止所有任务") ||
-            RelaySend.IsStop("重新发送") || RelaySend.IsStop(""))throw new Exception("stop guard");
-        Console.WriteLine("Passed: exact active thread, missing, ambiguous, other profile and composer guards.");
+        Console.WriteLine("Passed: exact active thread, missing, ambiguous, other profile guards.");
         var dir=Path.Combine(Path.GetTempPath(),"接力 & checks "+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var path=Path.Combine(dir,"rollout-test.jsonl");

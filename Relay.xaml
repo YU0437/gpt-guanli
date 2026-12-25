@@ -150,8 +150,8 @@
    <Button x:Name="edit" ToolTip="预览和编辑交接内容" Height="41" Margin="10,0" Padding="17,0">
     <StackPanel Orientation="Horizontal"><Path Data="M1,7 Q9,-4 17,7 Q9,18 1,7 Z M12,7 A3,3 0 1 1 6,7 A3,3 0 1 1 12,7" Margin="0,0,7,0" Stroke="{DynamicResource Accent}"/><TextBlock x:Name="editLabel" Text="预览"/></StackPanel>
    </Button>
-   <Button x:Name="copy" ToolTip="复制接力提示" Width="41" Height="41" Padding="0"><Path Data="M5,5 H15 V16 H5 Z M1,12 V1 H11"/></Button>
-   <Button x:Name="automatic" Height="41" Margin="10,0,0,0" Padding="16,0" Foreground="{DynamicResource Accent}" FontWeight="SemiBold" Content="自动接力 · 5%"/>
+   <Button x:Name="copy" ToolTip="复制 MD 文件和正文" Width="41" Height="41" Padding="0"><Path Data="M5,5 H15 V16 H5 Z M1,12 V1 H11"/></Button>
+   <Button x:Name="automatic" Height="41" Margin="10,0,0,0" Padding="16,0" Foreground="{DynamicResource Accent}" FontWeight="SemiBold" Content="择优接力"/>
   </StackPanel>
  </Grid>
 </Border>

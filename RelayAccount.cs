@@ -53,17 +53,22 @@ sealed class RelayAccount {
     }
     readonly string user,email;
     internal readonly Quota quota;
+    internal readonly DateTimeOffset? reset;
     RelayAccount(Result identity,Result usage){
         if(identity?.account?.type!="chatgpt")throw new IOException("未确认登录。");
         user=identity.userId;
         email=identity.account.email?.Trim();
         if(string.IsNullOrWhiteSpace(user) && string.IsNullOrWhiteSpace(email))throw new IOException("无法核实账号。");
-        if(usage==null || usage.ordinaryUsageAllowed==false)return;
+        if(usage==null)return;
         var limits=usage.rateLimits;
         if(usage.rateLimitsByLimitId!=null && usage.rateLimitsByLimitId.TryGetValue("codex",out var codex))limits=codex;
-        if(limits==null || (limits.limitId!=null && limits.limitId!="codex") ||
-            limits.spendControlReached==true || !string.IsNullOrEmpty(limits.rateLimitReachedType))return;
+        if(limits==null || (limits.limitId!=null && limits.limitId!="codex"))return;
         var slots=new[]{limits.primary,limits.secondary};
+        bool blocked=usage.ordinaryUsageAllowed==false || limits.spendControlReached==true ||
+            !string.IsNullOrEmpty(limits.rateLimitReachedType);
+        reset=slots.Where(s=>s!=null && (blocked || s.usedPercent>=100))
+            .Select(s=>s.Slot().Reset).Where(t=>t>DateTimeOffset.UtcNow).Min();
+        if(blocked)return;
         quota=new Quota{stamp=DateTimeOffset.UtcNow,
             shortTerm=slots.FirstOrDefault(s=>s?.windowDurationMins==300)?.Slot(),
             week=slots.FirstOrDefault(s=>s?.windowDurationMins==10080)?.Slot()};

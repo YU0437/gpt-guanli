@@ -71,6 +71,7 @@ sealed class Quota {
         public string codex_error_info {get;set;}
     }
     public class Payload : Failure {
+        public string turn_id {get;set;}
         public string type {get;set;}
         public Limits rate_limits {get;set;}
         public Failure error {get;set;}
@@ -186,6 +187,8 @@ sealed class Quota {
     }
     // Traverse complete lines backwards. Huge non-event lines are skipped
     // without materializing them. Only decode candidate event metadata.
+    static readonly byte[] eventHeader=Encoding.ASCII.GetBytes("\"event_msg\"");
+    internal static bool EventHeader(byte[] bytes,int start,int len)=>Candidate(bytes,start,len,null,eventHeader);
     static readonly byte[] token=Encoding.ASCII.GetBytes("\"token_count\"");
     static readonly byte[] started=Encoding.ASCII.GetBytes("\"task_started\"");
     static readonly byte[] complete=Encoding.ASCII.GetBytes("\"task_complete\"");
@@ -249,6 +252,13 @@ sealed class Quota {
         var result=outcome.Finish(previous,sample.previousTurn);
         sample.previousTurn|=outcome.previousTurn || outcome.ended;
         return result;
+    }
+    internal static Quota ChangedFile(string path,Quota previous){
+        lock(samples){
+            var q=LatestInFile(path,new byte[32768]);
+            if(q==null || previous==null)return q??previous;
+            return q.stamp>=previous.stamp?q.WithRelatedFailure(previous):previous.WithRelatedFailure(q);
+        }
     }
     public static Quota Read(string home)=>Read(home,false);
     internal static Quota Read(string home,bool strict){
